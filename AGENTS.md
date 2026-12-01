@@ -165,6 +165,16 @@ Only when asked (see Git and releases).
 4. **Tag `vX.Y.Z` and push the tag.** `wheels.yml` builds the 4 wheels, smoke-tests on Alpine and publishes to PyPI via trusted publishing (environment `pypi`).
 5. **Create the GitHub Release only after PyPI has the wheels,** with that version's changelog section as the release notes. The Marketplace offers the update from the release, and HA installs the requirement from PyPI.
 
+### Release candidates
+
+A release candidate tests the changes on a real install before the release. It is made on the release branch (`release-vX.Y.Z`) and follows the steps above, with these differences:
+
+- **Two version spellings:** `x.y.z-rc.N` in `Cargo.toml` (semver), `x.y.zrcN` in `manifest.json`, both `version` and the requirement (PEP 440). `cargo build` updates `Cargo.lock`.
+- **The changelog stays under `## Unreleased`.** It is renamed at the final release.
+- **Its own commit,** `Release candidate x.y.zrcN`, with only the version bump and a line on what the rc is for. Changes go in their own commits before it.
+- **Tag `vX.Y.ZrcN`.** PyPI treats it as a pre-release, so nobody gets it without asking for that version.
+- **GitHub pre-release** (`gh release create --prerelease`), titled `vulpes-ems x.y.zrcN`, once PyPI has the wheels. Notes: one paragraph on what it is and how to go back to the last release, one on what is new since the previous rc, then the whole Unreleased section.
+
 ## Privacy
 
 This project is developed against a real house. **Never commit personal data:**
