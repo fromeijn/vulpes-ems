@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use vulpes_core::{BatteryParams, GridLimits, ModeDef, Store};
 use vulpes_load::{Country, ProfileForecaster, ProfileOptions};
-use vulpes_opt::{Problem, SlotInput, optimize, step};
+use vulpes_opt::{Problem, SlotInput, optimize, step, terminal_value};
 use vulpes_price::LinearTariff;
 use vulpes_price::wholesale::{self, Drivers, WholesaleForecaster};
 
@@ -379,13 +379,6 @@ fn price_forecasters(
     Ok((profile, regression))
 }
 
-/// Value of stored energy after the horizon: median import price × discharge efficiency.
-fn terminal_value(slots: &[SlotInput], discharge_eff: f64) -> f64 {
-    let mut v: Vec<f64> = slots.iter().map(|x| x.import_price).collect();
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2] * discharge_eff
-}
-
 /// The threshold rules: `[charge, grid, net_zero, discharge]` mode indices.
 fn rule_choice(r: &Rules, idx: [usize; 4], import: f64, soc_frac: f64) -> usize {
     let [charge, grid, net_zero, discharge] = idx;
@@ -469,7 +462,7 @@ fn simulate(
             battery: b,
             grid: &site.grid,
             soc0_wh: soc,
-            terminal_value_per_kwh: terminal_value(s, b.discharge_eff),
+            terminal_value_per_kwh: terminal_value(s, b),
             soc_step_wh: 100.0,
         })
         .slots[0]
@@ -933,10 +926,11 @@ mod tests {
     #[test]
     fn tally_settles_import_export_and_wear() {
         let mut t = Tally::default();
-        t.settle(2000.0, 1000.0, 0.30, 0.10, 0.02); // import 2 kWh, 1 kWh through the battery
-        assert!((t.cost - (0.60 + 0.02)).abs() < 1e-12);
-        t.settle(-1000.0, -500.0, 0.30, 0.10, 0.02); // export 1 kWh
-        assert!((t.cost - (0.62 - 0.10 + 0.01)).abs() < 1e-12);
+        // Import 2 kWh, 1 kWh into the battery: half the wear of 0.02 per kWh cycled.
+        t.settle(2000.0, 1000.0, 0.30, 0.10, 0.02);
+        assert!((t.cost - (0.60 + 0.01)).abs() < 1e-12);
+        t.settle(-1000.0, -500.0, 0.30, 0.10, 0.02); // export 1 kWh, 0.5 kWh out of the battery
+        assert!((t.cost - (0.61 - 0.10 + 0.005)).abs() < 1e-12);
         assert_eq!((t.import_kwh, t.export_kwh, t.throughput_kwh), (2.0, 1.0, 1.5));
     }
 
@@ -1048,19 +1042,6 @@ mod tests {
             other.forecast_with(h, Some(0.5), Some(0.0)),
             regression.forecast_with(h, Some(0.5), Some(0.0))
         );
-    }
-
-    #[test]
-    fn terminal_value_is_the_median_import_price_after_losses() {
-        let s = |p: f64| SlotInput {
-            load_w: 0.0,
-            pv_w: 0.0,
-            import_price: p,
-            export_price: p,
-            min_soc_wh: None,
-        };
-        let v = [s(0.4), s(0.1), s(0.3)];
-        assert!((terminal_value(&v, 0.9) - 0.27).abs() < 1e-12);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use chrono::{DateTime, Datelike};
 use chrono_tz::Tz;
 use std::collections::{HashMap, HashSet};
 use vulpes_load::{Country, ProfileForecaster, ProfileOptions};
-use vulpes_opt::{Problem, SlotInput, optimize};
+use vulpes_opt::{Problem, SlotInput, optimize, terminal_value};
 use vulpes_price::wholesale::{Drivers, Method, WholesaleForecaster};
 use vulpes_solar::model::{Weather, system_ac_power, validate_planes};
 use vulpes_solar::sun_position;
@@ -455,11 +455,7 @@ pub fn plan(req: &PlanRequest) -> Result<PlanResponse> {
         .zip(first_forecast_hour)
         .map(|(anchor, hour)| anchor.at(hour));
 
-    let terminal = {
-        let mut v: Vec<f64> = inputs.iter().map(|s| s.import_price).collect();
-        v.sort_by(f64::total_cmp);
-        v[v.len() / 2] * req.battery.discharge_eff
-    };
+    let terminal = terminal_value(&inputs, &req.battery);
     let plan = optimize(&Problem {
         slots: &inputs,
         dt_h,
@@ -1740,10 +1736,11 @@ mod tests {
     }
 
     #[test]
-    fn terminal_value_is_the_median_price_after_discharge_losses() {
+    fn terminal_value_is_the_median_price_after_wear_and_discharge_losses() {
         let resp = plan(&request(1_781_000_000)).unwrap();
-        // 6 hours at 0.10 and 18 at 0.40: the median is 0.40.
-        assert!((resp.summary.terminal_value_per_kwh - 0.40 * 0.95).abs() < 1e-12);
+        // 6 hours at 0.10 and 18 at 0.40: the median is 0.40. Discharging the
+        // energy later costs half the wear of 0.02 per kWh cycled.
+        assert!((resp.summary.terminal_value_per_kwh - (0.40 - 0.01) * 0.95).abs() < 1e-12);
     }
 
     #[test]

@@ -31,7 +31,7 @@
           "discharge_eff": "Ontlaadrendement",
           "min_soc": "Minimale laadtoestand",
           "max_soc": "Maximale laadtoestand",
-          "wear_cost": "Slijtagekosten van de batterij per kWh doorvoer",
+          "wear_cost": "Slijtagekosten van de batterij per opgeslagen kWh",
           "max_import_w": "Maximale netafname",
           "max_export_w": "Maximale teruglevering"
         },
@@ -40,7 +40,7 @@
           "charge_eff": "Rendement in één richting, van het net de batterij in (0,95 = 95%). Het totale rendement is laad- × ontlaadrendement.",
           "discharge_eff": "Rendement in één richting, van de batterij naar het huis of het net.",
           "min_soc": "De laagste laadtoestand die de batterij mag bereiken. Moet onder het maximum liggen.",
-          "wear_cost": "Kosten van batterijslijtage per kWh die door de batterij gaat. Vulpes laadt en ontlaadt alleen als het prijsverschil hoger is. Batterijprijs ÷ (bruikbare capaciteit × verwachte volle cycli); 0,02–0,05 is gebruikelijk.",
+          "wear_cost": "Kosten van batterijslijtage per kWh die de batterij in gaat en er weer uit komt. Vulpes laadt en ontlaadt alleen als het prijsverschil hoger is dan dit, boven op de verliezen. Batterijprijs ÷ (bruikbare capaciteit × verwachte volle cycli) is het maximum. Een batterij veroudert meestal voordat die cycli bereikt zijn, dus een lagere waarde is redelijk; bij 0 laadt en ontlaadt Vulpes voor elke winst.",
           "max_import_w": "Volgt uit de hoofdzekering, bijvoorbeeld 3 × 25 A × 230 V = 17250 W.",
           "max_export_w": "Het maximale vermogen dat je mag terugleveren; vaak gelijk aan de afnamegrens."
         }
@@ -204,7 +204,7 @@
           "discharge_eff": "Ontlaadrendement",
           "min_soc": "Minimale laadtoestand",
           "max_soc": "Maximale laadtoestand",
-          "wear_cost": "Slijtagekosten van de batterij per kWh doorvoer",
+          "wear_cost": "Slijtagekosten van de batterij per opgeslagen kWh",
           "max_import_w": "Maximale netafname",
           "max_export_w": "Maximale teruglevering"
         },
@@ -213,7 +213,7 @@
           "charge_eff": "Rendement in één richting, van het net de batterij in (0,95 = 95%). Het totale rendement is laad- × ontlaadrendement.",
           "discharge_eff": "Rendement in één richting, van de batterij naar het huis of het net.",
           "min_soc": "De laagste laadtoestand die de batterij mag bereiken. Moet onder het maximum liggen.",
-          "wear_cost": "Kosten van batterijslijtage per kWh die door de batterij gaat. Vulpes laadt en ontlaadt alleen als het prijsverschil hoger is. Batterijprijs ÷ (bruikbare capaciteit × verwachte volle cycli); 0,02–0,05 is gebruikelijk.",
+          "wear_cost": "Kosten van batterijslijtage per kWh die de batterij in gaat en er weer uit komt. Vulpes laadt en ontlaadt alleen als het prijsverschil hoger is dan dit, boven op de verliezen. Batterijprijs ÷ (bruikbare capaciteit × verwachte volle cycli) is het maximum. Een batterij veroudert meestal voordat die cycli bereikt zijn, dus een lagere waarde is redelijk; bij 0 laadt en ontlaadt Vulpes voor elke winst.",
           "max_import_w": "Volgt uit de hoofdzekering, bijvoorbeeld 3 × 25 A × 230 V = 17250 W.",
           "max_export_w": "Het maximale vermogen dat je mag terugleveren; vaak gelijk aan de afnamegrens."
         }

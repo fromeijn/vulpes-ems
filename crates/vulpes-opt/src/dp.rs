@@ -2,8 +2,8 @@
 //!
 //! Backward induction with linear interpolation of the value function between
 //! SOC grid points. Costs: import − export revenue + battery wear; the energy
-//! left at the end is credited at `terminal_value_per_kwh` (expected future
-//! price × discharge efficiency), so there is no fixed end-SOC target.
+//! left at the end is credited at `terminal_value_per_kwh` (see
+//! [`terminal_value`]), so there is no fixed end-SOC target.
 
 use crate::physics::step;
 use vulpes_core::{BatteryParams, Behaviour, GridLimits, ModeDef};
@@ -63,9 +63,11 @@ pub struct Plan {
 }
 
 /// Cost of one slot: grid import at the import price, export credited at the
-/// export price, plus battery wear per kWh of AC throughput. Powers in W
-/// (grid positive = import), prices and wear in currency/kWh. The optimizer,
-/// the replay and the review all settle with this one formula.
+/// export price, plus battery wear. Powers in W (grid positive = import),
+/// prices and wear in currency/kWh. Wear is per kWh cycled: half of it is
+/// charged on the AC energy into the battery and half on the AC energy out,
+/// so a kWh that goes in and comes out again pays it once. The optimizer, the
+/// replay and the review all settle with this one formula.
 pub fn slot_cost(
     grid_w: f64,
     battery_w: f64,
@@ -80,7 +82,26 @@ pub fn slot_cost(
     } else {
         kwh * export_price
     };
-    energy + wear * battery_w.abs() * dt_h / 1000.0
+    energy + 0.5 * wear * battery_w.abs() * dt_h / 1000.0
+}
+
+/// Value per kWh of the energy left in the battery after the horizon: the
+/// median import price of the slots, less the wear of discharging it later
+/// (half the wear per kWh cycled, see [`slot_cost`]), after discharge losses.
+/// Wear takes the value down to zero at most: energy that is not worth
+/// discharging stays where it is. Zero without slots.
+pub fn terminal_value(slots: &[SlotInput], battery: &BatteryParams) -> f64 {
+    let mut prices: Vec<f64> = slots.iter().map(|s| s.import_price).collect();
+    prices.sort_by(f64::total_cmp);
+    let Some(&median) = prices.get(prices.len() / 2) else {
+        return 0.0;
+    };
+    let after_wear = if median > 0.0 {
+        (median - 0.5 * battery.wear_cost_per_kwh).max(0.0)
+    } else {
+        median
+    };
+    after_wear * battery.discharge_eff
 }
 
 /// Penalty per Wh below the reserve: large enough to dominate any price.
@@ -275,11 +296,61 @@ mod tests {
     }
 
     #[test]
-    fn no_arbitrage_when_spread_is_below_losses_and_wear() {
+    fn no_arbitrage_when_spread_is_below_losses() {
         let mut s = vec![slot(300.0, 0.0, 0.30); 3];
         s.extend(vec![slot(1500.0, 0.0, 0.32); 3]);
-        let plan = solve(&s, 1000.0, 0.02, 0.0);
+        let plan = solve(&s, 1000.0, 0.0, 0.0);
         assert!(plan.slots[..3].iter().all(|x| x.mode != 0), "{plan:?}");
+    }
+
+    /// Does the plan charge from the grid at 0.20 to cover the load at 0.25?
+    /// A kWh charged gives 0.9025 kWh back, so the trade earns 0.0256 per kWh
+    /// charged before wear, and costs 0.95 × wear.
+    fn charges_on_a_small_spread(wear: f64) -> bool {
+        let mut s = vec![slot(300.0, 0.0, 0.20); 3];
+        s.extend(vec![slot(1500.0, 0.0, 0.25); 3]);
+        solve(&s, 1000.0, wear, 0.0).slots[..3]
+            .iter()
+            .any(|x| x.mode == 0)
+    }
+
+    #[test]
+    fn no_arbitrage_when_spread_is_below_losses_and_wear() {
+        assert!(charges_on_a_small_spread(0.0), "losses alone leave a margin");
+        assert!(!charges_on_a_small_spread(0.04));
+    }
+
+    #[test]
+    fn wear_counts_once_per_kwh_cycled() {
+        // Wear of 0.02 takes 0.019 of the 0.0256 margin. Counted on the way in
+        // and again on the way out it was 0.038, and the plan did not trade.
+        assert!(charges_on_a_small_spread(0.02));
+        // A kWh in and a kWh out pay the wear once between them.
+        let cycle =
+            slot_cost(0.0, 1000.0, 0.0, 0.0, 1.0, 0.02) + slot_cost(0.0, -1000.0, 0.0, 0.0, 1.0, 0.02);
+        assert!((cycle - 0.02).abs() < 1e-12);
+    }
+
+    #[test]
+    fn terminal_value_is_the_median_price_after_wear_and_losses() {
+        let s: Vec<SlotInput> = [0.4, 0.1, 0.3].iter().map(|&p| slot(0.0, 0.0, p)).collect();
+        // The median is 0.3; discharging later costs half the wear; 5 % is lost.
+        assert!((terminal_value(&s, &bat(0.0)) - 0.3 * 0.95).abs() < 1e-12);
+        assert!((terminal_value(&s, &bat(0.02)) - 0.29 * 0.95).abs() < 1e-12);
+        // An even count takes the upper of the two middle prices.
+        assert!((terminal_value(&s[..2], &bat(0.0)) - 0.4 * 0.95).abs() < 1e-12);
+        assert!((terminal_value(&s[1..2], &bat(0.0)) - 0.1 * 0.95).abs() < 1e-12);
+    }
+
+    #[test]
+    fn terminal_value_edge_cases() {
+        assert_eq!(terminal_value(&[], &bat(0.02)), 0.0);
+        // Wear above the price: the energy is worth nothing, not less than nothing.
+        assert_eq!(terminal_value(&[slot(0.0, 0.0, 0.05)], &bat(0.20)), 0.0);
+        // A negative or zero median price is left as it is.
+        let negative = terminal_value(&[slot(0.0, 0.0, -0.10)], &bat(0.02));
+        assert!((negative + 0.10 * 0.95).abs() < 1e-12);
+        assert_eq!(terminal_value(&[slot(0.0, 0.0, 0.0)], &bat(0.02)), 0.0);
     }
 
     #[test]
@@ -486,10 +557,10 @@ mod tests {
 
     #[test]
     fn slot_cost_settles_import_export_and_wear() {
-        // Import 2 kWh at 0.30 with 1 kWh through the battery at 0.02/kWh wear.
-        assert!((slot_cost(2000.0, 1000.0, 0.30, 0.10, 1.0, 0.02) - 0.62).abs() < 1e-12);
+        // Import 2 kWh at 0.30 with 1 kWh into the battery: half the wear of 0.02 per kWh cycled.
+        assert!((slot_cost(2000.0, 1000.0, 0.30, 0.10, 1.0, 0.02) - 0.61).abs() < 1e-12);
         // Export 1 kWh at 0.10 is a credit; discharge wear counts the same as charge.
-        assert!((slot_cost(-1000.0, -500.0, 0.30, 0.10, 1.0, 0.02) - (-0.10 + 0.01)).abs() < 1e-12);
+        assert!((slot_cost(-1000.0, -500.0, 0.30, 0.10, 1.0, 0.02) - (-0.10 + 0.005)).abs() < 1e-12);
         // A quarter hour is a quarter of the energy.
         assert!((slot_cost(2000.0, 0.0, 0.30, 0.10, 0.25, 0.0) - 0.15).abs() < 1e-12);
         // Zero grid power costs nothing, whichever price applies; negative prices flip the sign.

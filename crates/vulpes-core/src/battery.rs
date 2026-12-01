@@ -11,7 +11,8 @@ pub struct BatteryParams {
     /// Minimum and maximum state of charge as fractions (0..=1).
     pub min_soc: f64,
     pub max_soc: f64,
-    /// Wear cost per kWh of throughput (charged + discharged), in currency units.
+    /// Wear cost per kWh cycled, in currency units: half is charged on the
+    /// energy into the battery and half on the energy out (`vulpes_opt::slot_cost`).
     pub wear_cost_per_kwh: f64,
 }
 

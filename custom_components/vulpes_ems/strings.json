@@ -31,7 +31,7 @@
           "discharge_eff": "Discharge efficiency",
           "min_soc": "Minimum state of charge",
           "max_soc": "Maximum state of charge",
-          "wear_cost": "Battery wear cost per kWh throughput",
+          "wear_cost": "Battery wear cost per kWh cycled",
           "max_import_w": "Maximum grid import",
           "max_export_w": "Maximum grid export"
         },
@@ -40,7 +40,7 @@
           "charge_eff": "One-way efficiency from the grid into the battery (0.95 = 95%). Round trip is charge × discharge efficiency.",
           "discharge_eff": "One-way efficiency from the battery to the house or grid.",
           "min_soc": "The lowest state of charge the battery may reach. Must be below the maximum.",
-          "wear_cost": "Cost of battery wear per kWh that goes through the battery. Vulpes only cycles the battery when the price difference beats this. Battery price ÷ (usable capacity × expected full cycles); 0.02–0.05 is typical.",
+          "wear_cost": "Cost of battery wear per kWh that goes into the battery and comes out again. Vulpes only cycles the battery when the price difference beats this, on top of the losses. Battery price ÷ (usable capacity × expected full cycles) is the most it can be. A battery usually ages before it reaches those cycles, so a lower value is reasonable; with 0, Vulpes cycles for any gain.",
           "max_import_w": "From the main fuse, for example 3 × 25 A × 230 V = 17250 W.",
           "max_export_w": "The maximum power you may feed into the grid; often the same as the import limit."
         }
@@ -204,7 +204,7 @@
           "discharge_eff": "Discharge efficiency",
           "min_soc": "Minimum state of charge",
           "max_soc": "Maximum state of charge",
-          "wear_cost": "Battery wear cost per kWh throughput",
+          "wear_cost": "Battery wear cost per kWh cycled",
           "max_import_w": "Maximum grid import",
           "max_export_w": "Maximum grid export"
         },
@@ -213,7 +213,7 @@
           "charge_eff": "One-way efficiency from the grid into the battery (0.95 = 95%). Round trip is charge × discharge efficiency.",
           "discharge_eff": "One-way efficiency from the battery to the house or grid.",
           "min_soc": "The lowest state of charge the battery may reach. Must be below the maximum.",
-          "wear_cost": "Cost of battery wear per kWh that goes through the battery. Vulpes only cycles the battery when the price difference beats this. Battery price ÷ (usable capacity × expected full cycles); 0.02–0.05 is typical.",
+          "wear_cost": "Cost of battery wear per kWh that goes into the battery and comes out again. Vulpes only cycles the battery when the price difference beats this, on top of the losses. Battery price ÷ (usable capacity × expected full cycles) is the most it can be. A battery usually ages before it reaches those cycles, so a lower value is reasonable; with 0, Vulpes cycles for any gain.",
           "max_import_w": "From the main fuse, for example 3 × 25 A × 230 V = 17250 W.",
           "max_export_w": "The maximum power you may feed into the grid; often the same as the import limit."
         }

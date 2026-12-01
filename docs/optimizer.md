@@ -40,7 +40,9 @@ The optimizer and the replay simulator use this same function.
 
 The optimizer does backward induction over slot × SOC grid × mode, interpolating the value function linearly between SOC levels. The cost of each slot is:
 
-`import kWh × import price − export kWh × export price + wear × |battery kWh|`
+`import kWh × import price − export kWh × export price + wear × |battery kWh| ÷ 2`
+
+Wear is a cost per kWh cycled. Half of it is charged on the AC energy into the battery and half on the AC energy out, so a kWh that is stored and used again pays it once. It works as a margin: together with the round-trip losses it is the price difference a cycle has to beat. Battery price ÷ (usable capacity × expected full cycles) is its upper limit, the cost when the battery ends its life on cycles; a battery that ages by the calendar first has a lower real cost per cycle. With 0 the plan cycles for any gain.
 
 **Ties:** when modes score the same in a slot, the plan takes the least active one: a mode without a power setpoint before charge or discharge, and a plain mode before its `pv_curtail` or `no_export` variant. A full battery, for example, gives "charge" and "hold" the same outcome, and the plan says "hold".
 
@@ -50,7 +52,7 @@ Modes that are equally active can still tie: hold and self-consume do the same w
 
 **Horizon:** 84 hours. The length was chosen with the replay's horizon comparison (see [Replay](#replay)), which gives each lead time the forecast that was available then. When the weather forecast stops earlier, the plan ends where the weather ends, with a warning: slots without a solar forecast are not planned. The weather must reach three quarters of the first day (or of a shorter horizon), with at most a quarter of the covered slots missing; otherwise planning fails.
 
-**End of horizon:** no end-SOC target is imposed. Energy left in the battery is credited at a terminal value per kWh: the median import price over the horizon × discharge efficiency.
+**End of horizon:** no end-SOC target is imposed. Energy left in the battery is credited at a terminal value per kWh: (the median import price over the horizon − half the wear cost, for discharging it later) × discharge efficiency (`vulpes_opt::terminal_value`). Wear takes it down to zero at most.
 
 **Reserve:** an optional minimum SOC per slot is enforced with a large penalty.
 
