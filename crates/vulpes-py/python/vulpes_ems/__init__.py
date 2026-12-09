@@ -15,6 +15,7 @@ from ._core import (
     quarter_hour_floor,
     record_ha,
     review_ha,
+    weather_forecast,
 )
 
 __all__ = [
@@ -32,4 +33,5 @@ __all__ = [
     "quarter_hour_floor",
     "record_ha",
     "review_ha",
+    "weather_forecast",
 ]

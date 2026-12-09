@@ -117,6 +117,16 @@ fn energyzero_published(py: Python<'_>, today: String, quarter: bool) -> PyResul
         .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+/// The weather forecast for the plan from a JSON `WeatherRequest` (as
+/// `vulpes_ems.ha("weather_fetch", …)` returns it); returns the JSON list of
+/// weather slots that `plan_ha` and `plan` take as `weather`. Runs without
+/// the GIL (one request to Open-Meteo).
+#[pyfunction]
+fn weather_forecast(py: Python<'_>, request_json: String) -> PyResult<String> {
+    py.detach(|| vulpes_engine::weather_json(&request_json))
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 /// Wind and solar at the price reference points from a JSON `DriversRequest`
 /// (as `vulpes_ems.ha("price_drivers_fetch", …)` returns it); returns a JSON
 /// `DriversResponse`. Runs without the GIL (it fetches weather, one request
@@ -135,6 +145,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(calibrate_solar, m)?)?;
     m.add_function(wrap_pyfunction!(energyzero_hourly, m)?)?;
     m.add_function(wrap_pyfunction!(price_drivers, m)?)?;
+    m.add_function(wrap_pyfunction!(weather_forecast, m)?)?;
     m.add_function(wrap_pyfunction!(ha, m)?)?;
     m.add_function(wrap_pyfunction!(plan_ha, m)?)?;
     m.add_function(wrap_pyfunction!(calibrate_ha, m)?)?;

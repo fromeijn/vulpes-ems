@@ -58,7 +58,7 @@ fn user_mode(cfg: &Cfg, state: Option<&str>) -> Option<String> {
 }
 
 /// Build the engine's record request from what the coordinator has: `cfg`,
-/// `now`, `timezone`, the `plan` (null when the refresh failed), the SOC
+/// `now`, `timezone`, the `plan` (the last one that succeeded, or null), the SOC
 /// state `soc_state`, the mode entity's `mode_state`, `active`, the
 /// `last_command` and `last_error` of the control script, the energy
 /// `stats`, the `wholesale` history and the `price_drivers_past` rows.
@@ -82,7 +82,12 @@ pub fn record_request(req: &Value) -> Result<RecordRequest> {
         .is_some_and(|e| !e.is_empty());
     Ok(RecordRequest {
         now,
-        plan: req.get("plan").filter(|p| !p.is_null()).and_then(record_plan),
+        // After a failed planning run the plan is an earlier one. Control follows it while
+        // it is fresh, so the slot is recorded from it; a stale plan counts as no plan.
+        plan: req
+            .get("plan")
+            .filter(|p| crate::control::is_fresh(p, now as f64))
+            .and_then(record_plan),
         soc_pct: soc_value(req.get("soc_state").and_then(Value::as_str)),
         active,
         followed: active && command_ok && !error,
@@ -345,6 +350,39 @@ mod tests {
         );
         v["plan"] = Value::Null;
         assert!(record_request(&v).unwrap().plan.is_none());
+    }
+
+    /// After failed planning runs the coordinator still holds the last plan that succeeded.
+    /// Control follows it while it is fresh, and the slot record says so.
+    #[test]
+    fn an_earlier_plan_is_recorded_while_control_follows_it() {
+        let stale_after = crate::control::STALE_AFTER_S as i64;
+        let mut p = plan();
+        p["slots"] = Value::Array(
+            (0..stale_after / 900 + 4)
+                .map(|k| {
+                    json!({"start": T0 + 900 * k, "mode": "charge", "pv_off": false, "no_export": false,
+                           "pv_w": 0.0, "load_w": 300.0, "import_price": 0.2, "export_price": 0.05,
+                           "price_known": true})
+                })
+                .collect(),
+        );
+        let at = |now: i64| {
+            let mut v = request(now);
+            v["plan"] = p.clone();
+            record_request(&v).unwrap()
+        };
+        // Two quarter hours after the plan was made: still the plan that control follows.
+        let r = at(T0 + 1800 + 20);
+        assert_eq!(r.plan.as_ref().map(|p| p.planned_at), Some(T0));
+        let mut store = vulpes_core::Store::open_in_memory().unwrap();
+        vulpes_engine::history::record(&mut store, &r).unwrap();
+        let slot = &store.plan_slots(T0 + 1800, T0 + 2700).unwrap()[0];
+        assert_eq!(slot.mode.as_deref(), Some("charge"));
+        assert!(slot.followed);
+        // Too old to follow: the safe command went out, and the slot has no plan.
+        assert!(at(T0 + stale_after).plan.is_some());
+        assert!(at(T0 + stale_after + 1).plan.is_none());
     }
 
     #[test]

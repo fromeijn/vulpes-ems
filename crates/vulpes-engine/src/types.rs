@@ -80,6 +80,21 @@ pub struct WeatherSlot {
     pub wind_speed: f64,
 }
 
+/// What [`crate::weather`] fetches: the forecast a plan at `location` over
+/// `horizon_h` needs. The models default to the plan's, so a plan made with
+/// the result is the plan that would have fetched it itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeatherRequest {
+    pub location: Location,
+    #[serde(default = "default_horizon")]
+    pub horizon_h: u32,
+    #[serde(default = "default_models")]
+    pub weather_models: Vec<String>,
+    #[serde(default = "default_tail_model")]
+    pub weather_tail_model: Option<String>,
+}
+
 /// Unknown keys are rejected here and in `location`, `export`, `known_prices`,
 /// `published_wholesale` and `weather`, so that a misspelled optional key, or a key from another
 /// version like the former `export.net_metering`, cannot silently change the
@@ -130,7 +145,9 @@ pub struct PlanRequest {
     /// correction did worse than the plain profile lately, the profile is used.
     #[serde(default)]
     pub price_drivers: Option<PriceDrivers>,
-    /// Optional weather override (tests, offline use); otherwise fetched from Open-Meteo.
+    /// The weather forecast per slot start, as [`crate::weather`] returns it: a host
+    /// that plans often fetches it once and passes it to each plan. Without it the
+    /// plan fetches the forecast from Open-Meteo itself.
     #[serde(default)]
     pub weather: Option<Vec<WeatherSlot>>,
 }

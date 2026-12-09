@@ -14,7 +14,7 @@ pub mod time;
 mod types;
 
 pub use calibrate::calibrate;
-pub use engine::plan;
+pub use engine::{plan, weather};
 pub use types::*;
 
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +53,14 @@ pub fn plan_json(request: &str) -> Result<String> {
     serde_json::to_string(&resp).map_err(|e| Error::Request(e.to_string()))
 }
 
+/// JSON entry point: `request` is a [`WeatherRequest`], the result the list of
+/// [`WeatherSlot`]s for [`PlanRequest::weather`]. Fetches from Open-Meteo.
+pub fn weather_json(request: &str) -> Result<String> {
+    let req: WeatherRequest = serde_json::from_str(request).map_err(|e| Error::Request(e.to_string()))?;
+    let resp = guarded(|| weather(&req))?;
+    serde_json::to_string(&resp).map_err(|e| Error::Request(e.to_string()))
+}
+
 /// JSON entry point: `request` is a [`CalibrateRequest`], the result a [`CalibrateResponse`].
 pub fn calibrate_json(request: &str) -> Result<String> {
     let req: CalibrateRequest = serde_json::from_str(request).map_err(|e| Error::Request(e.to_string()))?;
@@ -71,6 +79,16 @@ mod tests {
         let slot = 3;
         let formatted: Result<()> = guarded(|| panic!("no slot {slot}"));
         assert_eq!(formatted.unwrap_err().to_string(), "internal error: no slot 3");
+    }
+
+    #[test]
+    fn weather_json_rejects_a_bad_request_without_fetching() {
+        let err = weather_json("not json").unwrap_err();
+        assert!(matches!(err, Error::Request(_)), "{err}");
+        let err = weather_json(r#"{"location": {"lat": 52.0, "lon": 5.0}, "horizon_h": 0}"#).unwrap_err();
+        assert!(err.to_string().contains("horizon_h"), "{err}");
+        let err = weather_json(r#"{"location": {"lat": 52.0}}"#).unwrap_err();
+        assert!(matches!(err, Error::Request(_)), "{err}");
     }
 
     #[test]

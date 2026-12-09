@@ -170,6 +170,31 @@ def test_published_prices_fetch_plan():
         vulpes_ems.energyzero_published("21-11-2026", True)
 
 
+def test_weather_forecast_checks_its_request_before_fetching():
+    # Invalid requests fail without the network.
+    with pytest.raises(ValueError, match="horizon_h"):
+        vulpes_ems.weather_forecast(json.dumps({"location": {"lat": 52.0, "lon": 5.0}, "horizon_h": 0}))
+    with pytest.raises(ValueError, match="invalid request"):
+        vulpes_ems.weather_forecast(json.dumps({"location": {"lat": 52.0}}))
+    with pytest.raises(ValueError):
+        vulpes_ems.weather_forecast("not json")
+    # Nothing cached: fetch, with a request the engine accepts, and nothing to fall back on.
+    first = ha("weather_fetch", now=NOW, lat=52.0, lon=5.0, fetched_at=None, cached_for=None)
+    assert first == {
+        "fetch": True,
+        "cache_usable": False,
+        "request": {"location": {"lat": 52.0, "lon": 5.0}, "horizon_h": ha("constants")["horizon_hours"]},
+    }
+    # The request as Python keeps it counts as the cached one: the next quarter hours don't fetch.
+    kept = json.loads(json.dumps(first["request"]))
+    again = ha("weather_fetch", now=NOW + 900, lat=52.0, lon=5.0, fetched_at=NOW, cached_for=kept)
+    assert (again["fetch"], again["cache_usable"]) == (False, True)
+    hour_later = ha("weather_fetch", now=NOW + 3600, lat=52.0, lon=5.0, fetched_at=NOW, cached_for=kept)
+    assert (hour_later["fetch"], hour_later["cache_usable"]) == (True, True)
+    moved = ha("weather_fetch", now=NOW + 900, lat=48.0, lon=11.0, fetched_at=NOW, cached_for=kept)
+    assert (moved["fetch"], moved["cache_usable"]) == (True, False)
+
+
 def test_price_drivers_without_a_request_fetches_nothing():
     # Nothing asked: no network, both parts null.
     assert json.loads(vulpes_ems.price_drivers("{}")) == {"past": None, "ahead": None}
@@ -285,7 +310,7 @@ def test_every_ha_op_answers():
         "check_sources": {"cfg": HA_CFG, "soc_state": "50", "price_attributes": prices, "stats": stats},
         "dashboard_defaults": {"prefs": None},
         "energy_ids": {"cfg": HA_CFG},
-        "command": {"cfg": HA_CFG, "plan": plan, "now": NOW, "failed": False},
+        "command": {"cfg": HA_CFG, "plan": plan, "now": NOW},
         "safe_command": {"cfg": HA_CFG, "now": NOW, "fallback": False},
         "control_state": {"active": True, "last": {"fallback": False}, "error": None},
         "price_now": {"plan": plan, "now": NOW},
@@ -303,6 +328,7 @@ def test_every_ha_op_answers():
         "calibration_inputs": {"cfg": HA_CFG},
         "wholesale_fetch": {"cfg": {"wholesale_source": "energyzero"}, "now": NOW, "fetched_at": None},
         "wholesale_merge": {"now": NOW, "cached": [[NOW - 3600, 0.1]], "fetched": [[NOW, 0.2]]},
+        "weather_fetch": {"now": NOW, "lat": 52.0, "lon": 5.0, "fetched_at": None, "cached_for": None},
         "price_drivers_fetch": {
             "cfg": {"wholesale_source": "energyzero"},
             "now": NOW,
@@ -336,7 +362,7 @@ def test_script_variables_are_an_api():
     start = NOW - NOW % 900
     plan = {"planned_at": NOW, "slots": [{"start": start, "mode": "charge", "pv_off": False, "no_export": False,
                                           "grid_w": 2999.6, "battery_w": -1200.4}]}
-    cmd = ha("command", cfg=HA_CFG, plan=plan, now=NOW, failed=False)
+    cmd = ha("command", cfg=HA_CFG, plan=plan, now=NOW)
     assert cmd == {
         "mode": "charge",
         "pv_off": False,
@@ -351,8 +377,13 @@ def test_script_variables_are_an_api():
         "until": "2026-06-09T10:15:00+00:00",
     }
     assert isinstance(cmd["power_w"], int) and isinstance(cmd["soc_min"], float)
-    safe = ha("command", cfg=HA_CFG, plan=plan, now=NOW, failed=True)
-    assert (safe["mode"], safe["fallback"], safe["planned_grid_w"]) == ("self_consume", True, None)
+    # A plan from before a failed run is followed while it is fresh; a stale one is not.
+    earlier = {**plan, "planned_at": NOW - 900}
+    assert ha("command", cfg=HA_CFG, plan=earlier, now=NOW) == cmd
+    stale = {**plan, "planned_at": NOW - ha("constants")["stale_after_s"] - 1}
+    for unusable in (stale, None):
+        safe = ha("command", cfg=HA_CFG, plan=unusable, now=NOW)
+        assert (safe["mode"], safe["fallback"], safe["planned_grid_w"]) == ("self_consume", True, None)
 
 
 def test_plan_ha_offline():
@@ -504,9 +535,10 @@ def test_script_result_and_stats_start():
 
 def test_health_op():
     out = ha("health", cfg={"wholesale_source": "none"}, now=NOW, timezone="UTC", refresh_ok=True,
-             last_success=NOW, soc_state="50", newest_energy_ts=NOW - 7200,
+             last_success=NOW, soc_state="50", newest_energy_ts=NOW - 7200, weather_fetched_at=NOW - 900,
              price_attributes=[["today", [{"start": NOW - 3600, "price": 0.2}, {"start": NOW, "price": 0.2}]]])
     assert out["status"] == "ok", out
     assert out["problems"] == []
     assert {"check": "tariff", "state": "ok", "detail": ""} in out["checks"]
+    assert {"check": "weather", "state": "ok", "detail": ""} in out["checks"]
     assert ha("issue_ids") == ["soc_unavailable", "no_plan", "energy_stopped", "script_failing"]

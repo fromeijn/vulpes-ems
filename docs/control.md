@@ -11,7 +11,7 @@ Vulpes starts in shadow mode: it plans and publishes sensors, but changes nothin
    - immediately when you turn Active on;
    - when the `vulpes_ems.update_plan` action is called (see [Update the plan now](#update-the-plan-now)).
 
-   The switch keeps its state across restarts. After a restart Vulpes applies the first plan as soon as it is ready, usually within seconds of Home Assistant having started; it sends no safe command before it, and the Battery control sensor shows `waiting` until then. If that first plan fails, the safe command (`fallback: true`) is sent, as for any failed plan.
+   The switch keeps its state across restarts. After a restart Vulpes applies the first plan as soon as it is ready, usually within seconds of Home Assistant having started; it sends no safe command before it, and the Battery control sensor shows `waiting` until then. If that first plan fails, there is no plan to follow yet, and the safe command (`fallback: true`) is sent.
 4. When you turn Active off, Vulpes sends the safe command once, with `fallback: false`, so your inverter returns to normal self-consumption. The same happens when the integration is unloaded while Active is on: for example when you change its settings, clear the script, or disable or delete the entry. After a settings change the switch comes back on and Vulpes applies the plan again straight away.
 
 Vulpes waits for the script to finish, for at most 60 seconds. So keep it short: no delays or long waits.
@@ -37,7 +37,7 @@ automation:
 ```
 
 - **Cooldown:** the first call plans at once. Calls during that run or in the 30 seconds after it become one more run when the 30 seconds are over, so a sensor that updates a few times in a row gives two plans at most. Such a call returns before its plan is made. If a run takes longer than 30 seconds, a call made during it is dropped and the next quarter hour picks the change up.
-- **Don't trigger on every change of the price sensor.** Each plan fetches the weather forecast from a free service, and each run with Active on calls your script.
+- **Don't trigger on every change of the price sensor.** Each run with Active on calls your script.
 - **The plan still starts at the quarter hour.** A plan made at 13:18 covers 13:15 to 13:30 as a whole slot, with the state of charge of 13:18. The mode for that slot can change, so your script may be called with another mode for the rest of it.
 - A failing plan is not an error of the action: it shows on the Status sensor, as for a scheduled run.
 
@@ -67,9 +67,10 @@ The mode values stay in English whatever the Home Assistant language: they are a
 
 ## Safety
 
+- **When planning fails:** a plan covers the next 84 hours, so when a planning run fails (the network is down, the SOC sensor is unavailable), Vulpes keeps following the last plan that succeeded, with `fallback: false`, for up to 2 hours. The Status sensor shows the failure meanwhile, and its `control` check says how old the plan is. The weather forecast is fetched once an hour and kept, so a network failure alone doesn't stop planning.
 - **Safe command:** `mode: self_consume`, `pv_off: false`, `no_export: false`, `fallback: true`. Vulpes sends it instead of the plan in these cases:
-  - planning failed (for example the SOC sensor is unavailable);
-  - the plan is more than 30 minutes old;
+  - there is no plan yet (the first plan after a start failed);
+  - the last plan that succeeded is more than 2 hours old;
   - the plan has no slot for the current time.
 - **Errors:** if the script or one of its actions fails (for example the inverter is offline), the error is logged and shown in the `error` attribute of the Battery control sensor. The next slot tries again.
 - **Inverter failsafe:** if Home Assistant itself stops, Vulpes can't send anything. Use the inverter's own failsafe or timeout where it has one, set longer than 15 minutes, so that it returns to normal operation by itself.

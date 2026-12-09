@@ -2,8 +2,9 @@
 
 All logic lives in Rust (`crates/vulpes-ha`); this module only converts
 Home Assistant objects to JSON. `ha()` runs a pure op that takes
-microseconds, so it may run on the event loop; `plan_ha` and
-`calibrate_ha` fetch weather and run in the executor.
+microseconds, so it may run on the event loop; `plan_ha` (the optimizer),
+`calibrate_ha` and whatever fetches from the network (`weather_forecast`,
+`price_drivers`, the EnergyZero prices) run in the executor.
 """
 
 from __future__ import annotations

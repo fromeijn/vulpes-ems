@@ -1,6 +1,7 @@
 use crate::time::{day_start, local_date, local_midnight};
 use crate::{
-    Error, PlanRequest, PlanResponse, PlanSummary, PriceForecast, PriceMethod, Result, SlotPlan, WeatherSlot,
+    Error, Location, PlanRequest, PlanResponse, PlanSummary, PriceForecast, PriceMethod, Result, SlotPlan,
+    WeatherRequest, WeatherSlot,
 };
 use chrono::{DateTime, Datelike};
 use chrono_tz::Tz;
@@ -24,30 +25,76 @@ pub(crate) const WEATHER_VARS: &[&str] = &[
 /// Longest planning horizon accepted (hours): weather forecasts do not reach further.
 pub(crate) const MAX_HORIZON_H: u32 = 240;
 
-/// Weather per slot start: the mean over all models that have the slot, and
-/// the tail model where none of them does.
+/// Weather per slot start: the request's own, or the forecast fetched for it.
 fn fetch_weather(req: &PlanRequest) -> Result<HashMap<i64, WeatherSlot>> {
     if let Some(w) = &req.weather {
         return Ok(w.iter().map(|s| (s.start, *s)).collect());
     }
-    let mut models: Vec<&str> = req.weather_models.iter().map(String::as_str).collect();
+    fetch_forecast(
+        &req.location,
+        &req.weather_models,
+        req.weather_tail_model.as_deref(),
+        req.horizon_h,
+    )
+}
+
+/// Forecast days to fetch for a plan over `horizon_h`, from the start of today (UTC):
+/// the horizon from any hour of today, within what Open-Meteo offers.
+fn forecast_days(horizon_h: u32) -> u8 {
+    (horizon_h / 24 + 2).min(16) as u8
+}
+
+/// The forecast per slot start: the mean over all models that have the slot,
+/// and the tail model where none of them does.
+fn fetch_forecast(
+    location: &Location,
+    models: &[String],
+    tail: Option<&str>,
+    horizon_h: u32,
+) -> Result<HashMap<i64, WeatherSlot>> {
+    let mut models: Vec<&str> = models.iter().map(String::as_str).collect();
     // A tail model that is also a regular model is simply averaged with the rest.
-    let tail = req.weather_tail_model.as_deref().filter(|t| !models.contains(t));
+    let tail = tail.filter(|t| !models.contains(t));
     models.extend(tail);
-    let days = (req.horizon_h / 24 + 2).min(16) as u8;
     let series = open_meteo::fetch(&open_meteo::Request {
         location: SrcLocation {
-            lat: req.location.lat,
-            lon: req.location.lon,
+            lat: location.lat,
+            lon: location.lon,
         },
         models: &models,
         vars: WEATHER_VARS,
         // One past day: the forecast starts at UTC midnight, after sunrise in the far east,
         // and "PV forecast today" needs the weather since local midnight.
-        range: open_meteo::Range::Forecast { days, past_days: 1 },
+        range: open_meteo::Range::Forecast {
+            days: forecast_days(horizon_h),
+            past_days: 1,
+        },
     })
     .map_err(|e| Error::Weather(e.to_string()))?;
     Ok(with_tail(series, tail))
+}
+
+/// The weather slots in time order, as a plan request takes them.
+fn in_order(weather: HashMap<i64, WeatherSlot>) -> Vec<WeatherSlot> {
+    let mut slots: Vec<WeatherSlot> = weather.into_values().collect();
+    slots.sort_by_key(|s| s.start);
+    slots
+}
+
+/// Fetch the weather forecast a plan needs, to pass as [`PlanRequest::weather`].
+/// A host that plans every quarter hour fetches it once an hour and keeps
+/// planning on it when a later fetch fails.
+pub fn weather(req: &WeatherRequest) -> Result<Vec<WeatherSlot>> {
+    if req.horizon_h == 0 || req.horizon_h > MAX_HORIZON_H {
+        return Err(Error::Request(format!("horizon_h must be 1 to {MAX_HORIZON_H}")));
+    }
+    let weather = fetch_forecast(
+        &req.location,
+        &req.weather_models,
+        req.weather_tail_model.as_deref(),
+        req.horizon_h,
+    )?;
+    Ok(in_order(weather))
 }
 
 /// Average the regular models, then fill the slots none of them has from the
@@ -1043,6 +1090,91 @@ mod tests {
         );
         assert_eq!(w[&900].ghi, 1.0);
         assert!(average_models(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn forecast_days_cover_the_horizon_from_any_hour_of_today() {
+        assert_eq!(forecast_days(84), 5);
+        assert_eq!(forecast_days(24), 3);
+        assert_eq!(forecast_days(1), 2);
+        // From 23:00 UTC the horizon still fits in the days fetched.
+        for h in [1, 24, 36, 84, 168] {
+            assert!(u32::from(forecast_days(h)) * 24 >= h + 23, "{h}");
+        }
+        assert_eq!(forecast_days(MAX_HORIZON_H), 12);
+        assert_eq!(forecast_days(1000), 16, "Open-Meteo offers 16 days at most");
+    }
+
+    #[test]
+    fn fetched_weather_comes_in_time_order() {
+        let w: HashMap<i64, WeatherSlot> = [ws(1800, 3.0), ws(0, 1.0), ws(900, 2.0)]
+            .into_iter()
+            .map(|x| (x.start, x))
+            .collect();
+        let starts: Vec<i64> = in_order(w).iter().map(|s| s.start).collect();
+        assert_eq!(starts, [0, 900, 1800]);
+        assert!(in_order(HashMap::new()).is_empty());
+    }
+
+    /// The host fetches the forecast once and passes it to each plan as JSON: a plan
+    /// on weather that went through JSON is the plan on the weather itself.
+    #[test]
+    fn a_plan_on_weather_passed_as_json_is_the_same_plan() {
+        let req = request(1_781_000_000);
+        let direct = plan(&req).unwrap();
+        let fetched: HashMap<i64, WeatherSlot> = req
+            .weather
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| (s.start, *s))
+            .collect();
+        let json = serde_json::to_string(&in_order(fetched)).unwrap();
+        let mut cached = req.clone();
+        cached.weather = Some(serde_json::from_str(&json).unwrap());
+        let again = plan(&cached).unwrap();
+        assert_eq!(
+            serde_json::to_string(&direct).unwrap(),
+            serde_json::to_string(&again).unwrap()
+        );
+    }
+
+    #[test]
+    fn weather_request_defaults_and_checks() {
+        let r: WeatherRequest = serde_json::from_str(r#"{"location": {"lat": 52.0, "lon": 5.0}}"#).unwrap();
+        let plan_defaults = request(0);
+        assert_eq!(r.horizon_h, 84);
+        // The same models as a plan request without them, so the plan gets the forecast it would fetch.
+        let p: PlanRequest = {
+            let mut v = serde_json::to_value(&plan_defaults).unwrap();
+            let o = v.as_object_mut().unwrap();
+            o.remove("weather_models");
+            o.remove("weather_tail_model");
+            serde_json::from_value(v).unwrap()
+        };
+        assert_eq!(r.weather_models, p.weather_models);
+        assert_eq!(r.weather_tail_model, p.weather_tail_model);
+        // A misspelled key must not silently fetch the default.
+        assert!(
+            serde_json::from_str::<WeatherRequest>(
+                r#"{"location": {"lat": 52.0, "lon": 5.0}, "horizon": 24}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<WeatherRequest>("{}").is_err(),
+            "location is required"
+        );
+        // An invalid horizon is refused before any request goes out.
+        for horizon_h in [0, MAX_HORIZON_H + 1] {
+            let bad = WeatherRequest {
+                horizon_h,
+                ..r.clone()
+            };
+            let err = weather(&bad).unwrap_err();
+            assert!(matches!(err, Error::Request(_)), "{err}");
+            assert!(err.to_string().contains("horizon_h must be 1 to 240"), "{err}");
+        }
     }
 
     #[test]

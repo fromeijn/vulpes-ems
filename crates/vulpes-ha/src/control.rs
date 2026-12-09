@@ -4,7 +4,8 @@
 //! that the user picked, and again when the plan is updated on request (the
 //! `update_plan` action). The script turns the variables into inverter
 //! actions. When there is no usable plan, Vulpes sends the safe command
-//! instead: self-consume, with solar on and export allowed.
+//! instead: self-consume, with solar on and export allowed. A planning run
+//! that fails leaves the last plan usable until it is [`STALE_AFTER_S`] old.
 //!
 //! The variable names and mode values are an API (`docs/control.md`).
 
@@ -15,7 +16,12 @@ use serde_json::{Map, Value, json};
 
 pub const SLOT_S: f64 = 900.0;
 /// A plan older than this is not followed: the safe command is sent instead.
-pub const STALE_AFTER_S: f64 = 1800.0;
+/// Until then a plan stays usable when later planning runs fail (the network
+/// is down, the SOC sensor is unavailable): it was made for these quarter
+/// hours with the prices that still hold, and the battery's own SOC limits
+/// go with every command. After two hours the SOC may be far from what the
+/// plan expected.
+pub const STALE_AFTER_S: f64 = 7200.0;
 pub const SAFE_MODE: &str = "self_consume";
 /// How long the control script may run (s). Vulpes waits for it, so errors in its
 /// actions show on the Battery control sensor.
@@ -78,22 +84,27 @@ pub fn price_now(plan: Option<&Value>, now: f64) -> Value {
     json!({"import": price("import_price"), "export": price("export_price")})
 }
 
+/// Seconds since `plan` was made, `None` without its `planned_at`.
+pub fn plan_age(plan: &Value, now: f64) -> Option<f64> {
+    plan.get("planned_at").and_then(as_f64).map(|at| now - at)
+}
+
+/// Whether `plan` may still be followed at `now`: made at most [`STALE_AFTER_S`] ago.
+pub fn is_fresh(plan: &Value, now: f64) -> bool {
+    plan_age(plan, now).is_some_and(|age| age <= STALE_AFTER_S)
+}
+
 /// Script variables for `now`: the planned slot, or the safe command.
 ///
-/// The safe command is used when the last planning run failed, when the plan
-/// is older than [`STALE_AFTER_S`], or when it has no slot for `now`. Slots
-/// carry the Vulpes mode with `pv_off` and `no_export`, or a combined engine
-/// mode name.
-pub fn command(cfg: &Cfg, plan: Option<&Value>, now: f64, failed: bool) -> Value {
-    let plan = match plan {
-        Some(p) if !failed && truthy(Some(p)) => p,
-        _ => return safe_command(cfg, now, true),
-    };
-    let fresh = plan
-        .get("planned_at")
-        .and_then(as_f64)
-        .is_some_and(|at| now - at <= STALE_AFTER_S);
-    let Some(slot) = current_slot(plan, now).filter(|_| fresh) else {
+/// `plan` is the last plan that succeeded, also when a later planning run
+/// failed. The safe command is used without a plan, when the plan is older
+/// than [`STALE_AFTER_S`], or when it has no slot for `now`. Slots carry the
+/// Vulpes mode with `pv_off` and `no_export`, or a combined engine mode name.
+pub fn command(cfg: &Cfg, plan: Option<&Value>, now: f64) -> Value {
+    let slot = plan
+        .filter(|p| is_fresh(p, now))
+        .and_then(|p| current_slot(p, now));
+    let Some(slot) = slot else {
         return safe_command(cfg, now, true);
     };
     let name = slot.get("mode").and_then(Value::as_str).unwrap_or(SAFE_MODE);
@@ -191,7 +202,7 @@ mod tests {
             T0,
         );
         assert_eq!(
-            command(&cfg(), Some(&p), T0 + 900.0 + 20.0, false),
+            command(&cfg(), Some(&p), T0 + 900.0 + 20.0),
             json!({
                 "mode": "charge", "pv_off": false, "no_export": false, "power_control": "grid_setpoint",
                 "power_w": 3000, "soc_min": 11.0, "soc_max": 100.0, "planned_grid_w": 3000,
@@ -209,12 +220,7 @@ mod tests {
             ("self_consume", 0),
             ("idle", 0),
         ] {
-            let cmd = command(
-                &cfg(),
-                Some(&plan(vec![slot(0, mode, false, false)], T0)),
-                T0,
-                false,
-            );
+            let cmd = command(&cfg(), Some(&plan(vec![slot(0, mode, false, false)], T0)), T0);
             assert_eq!(
                 (cmd["mode"].as_str(), cmd["power_w"].as_i64()),
                 (Some(mode), Some(power))
@@ -226,12 +232,7 @@ mod tests {
     fn battery_power_control_is_passed_on() {
         let mut c = cfg();
         c.insert("power_control".into(), json!("battery_power"));
-        let cmd = command(
-            &c,
-            Some(&plan(vec![slot(0, "charge", false, false)], T0)),
-            T0,
-            false,
-        );
+        let cmd = command(&c, Some(&plan(vec![slot(0, "charge", false, false)], T0)), T0);
         assert_eq!(cmd["power_control"], "battery_power");
     }
 
@@ -241,8 +242,8 @@ mod tests {
             vec![slot(0, "self_consume", false, true), slot(1, "idle", true, false)],
             T0,
         );
-        let first = command(&cfg(), Some(&p), T0, false);
-        let second = command(&cfg(), Some(&p), T0 + 900.0, false);
+        let first = command(&cfg(), Some(&p), T0);
+        let second = command(&cfg(), Some(&p), T0 + 900.0);
         assert_eq!(
             (&first["mode"], &first["pv_off"], &first["no_export"]),
             (&json!("self_consume"), &json!(false), &json!(true))
@@ -256,52 +257,82 @@ mod tests {
     #[test]
     fn engine_mode_names_are_split_when_slots_were_not() {
         let s = json!({"start": T0, "mode": "hold:no_export", "grid_w": 0.0, "battery_w": 0.0});
-        let cmd = command(&cfg(), Some(&plan(vec![s], T0)), T0, false);
+        let cmd = command(&cfg(), Some(&plan(vec![s], T0)), T0);
         assert_eq!(
             (&cmd["mode"], &cmd["pv_off"], &cmd["no_export"]),
             (&json!("hold"), &json!(false), &json!(true))
         );
     }
 
+    /// A planning run that failed leaves the plan of the run before it, which has a slot
+    /// for the quarter hours that follow: that slot is sent, not the safe command.
     #[test]
-    fn fallback_when_planning_failed() {
-        let cmd = command(
-            &cfg(),
-            Some(&plan(vec![slot(0, "charge", false, false)], T0)),
-            T0,
-            true,
+    fn an_earlier_plan_is_followed_when_later_runs_failed() {
+        let p = plan(
+            vec![
+                slot(0, "hold", false, false),
+                slot(1, "charge", false, false),
+                slot(2, "discharge", true, false),
+            ],
+            T0 + 20.0,
         );
-        assert!(is_safe(&cmd));
-        assert_eq!(cmd["until"], "2026-11-08T12:15:00+00:00");
+        // The run at 12:15 failed: the plan of 12:00 is still the newest.
+        let next = command(&cfg(), Some(&p), T0 + 900.0 + 25.0);
+        assert_eq!(
+            (&next["mode"], &next["fallback"], &next["until"]),
+            (
+                &json!("charge"),
+                &json!(false),
+                &json!("2026-11-08T12:30:00+00:00")
+            )
+        );
+        assert_eq!(next["planned_grid_w"], 3000);
+        // And again at 12:30.
+        let later = command(&cfg(), Some(&p), T0 + 1800.0 + 25.0);
+        assert_eq!(
+            (&later["mode"], &later["pv_off"], &later["fallback"]),
+            (&json!("discharge"), &json!(true), &json!(false))
+        );
     }
 
     #[test]
     fn fallback_without_a_plan_or_slots() {
-        assert!(is_safe(&command(&cfg(), None, T0, false)));
-        assert!(is_safe(&command(&cfg(), Some(&plan(vec![], T0)), T0, false)));
+        let safe = command(&cfg(), None, T0);
+        assert!(is_safe(&safe));
+        assert_eq!(safe["until"], "2026-11-08T12:15:00+00:00");
+        assert!(is_safe(&command(&cfg(), Some(&json!(null)), T0)));
+        assert!(is_safe(&command(&cfg(), Some(&plan(vec![], T0)), T0)));
         let no_time = json!({"slots": [slot(0, "charge", false, false)]});
-        assert!(is_safe(&command(&cfg(), Some(&no_time), T0, false)));
-        assert!(is_safe(&command(&cfg(), Some(&json!({})), T0, false)));
+        assert!(is_safe(&command(&cfg(), Some(&no_time), T0)));
+        assert!(is_safe(&command(&cfg(), Some(&json!({})), T0)));
     }
 
     #[test]
     fn fallback_when_now_is_outside_the_plan() {
         let p = plan(vec![slot(0, "charge", false, false)], T0);
-        assert!(is_safe(&command(&cfg(), Some(&p), T0 + 900.0, false)));
-        assert!(is_safe(&command(&cfg(), Some(&p), T0 - 1.0, false)));
+        assert!(is_safe(&command(&cfg(), Some(&p), T0 + 900.0)));
+        assert!(is_safe(&command(&cfg(), Some(&p), T0 - 1.0)));
     }
 
     #[test]
     fn stale_plan_boundary() {
-        let p = plan((0..4).map(|i| slot(i, "charge", false, false)).collect(), T0);
-        let fresh = command(&cfg(), Some(&p), T0 + STALE_AFTER_S, false);
+        let slots = (STALE_AFTER_S / SLOT_S) as u32 + 2;
+        let p = plan((0..slots).map(|i| slot(i, "charge", false, false)).collect(), T0);
+        let fresh = command(&cfg(), Some(&p), T0 + STALE_AFTER_S);
         assert!(fresh["fallback"] == false && fresh["mode"] == "charge");
-        assert!(is_safe(&command(
-            &cfg(),
-            Some(&p),
-            T0 + STALE_AFTER_S + 1.0,
-            false
-        )));
+        assert!(is_safe(&command(&cfg(), Some(&p), T0 + STALE_AFTER_S + 1.0)));
+    }
+
+    #[test]
+    fn plan_age_and_freshness() {
+        let p = plan(vec![], T0);
+        assert_eq!(plan_age(&p, T0 + 60.0), Some(60.0));
+        assert!(is_fresh(&p, T0) && is_fresh(&p, T0 + STALE_AFTER_S));
+        assert!(!is_fresh(&p, T0 + STALE_AFTER_S + 1.0));
+        // Without a time the plan's age is unknown: not fresh.
+        assert_eq!(plan_age(&json!({"slots": []}), T0), None);
+        assert!(!is_fresh(&json!({"slots": []}), T0));
+        assert!(!is_fresh(&json!(null), T0));
     }
 
     #[test]

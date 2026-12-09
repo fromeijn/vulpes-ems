@@ -59,7 +59,7 @@ Import prices are scored only for hours whose price was not yet published a day 
 
 ### Control
 
-- **Control followed the plan:** the share of quarter hours with the Active switch on in which the script ran the planned command (not the safe fallback) without error.
+- **Control followed the plan:** the share of quarter hours with the Active switch on in which the script ran the planned command (not the safe fallback) without error. A quarter hour in which planning failed and the script ran the slot of the last plan that succeeded counts as followed, and is recorded with that plan's mode and prices.
 - **SOC tracking error:** for each hour in which control followed the plan in all four quarter hours, the planned modes are replayed from the measured SOC on the measured load and PV, and the result is compared with the measured SOC an hour later (percentage points). A persistent error points at a script that doesn't apply the modes, or battery settings (capacity, efficiencies, limits) that don't match the battery.
 
 Figures need three complete (or scored) days in a window, and SOC tracking twelve hours; until then they are unknown.
@@ -70,21 +70,22 @@ The Status sensor is the worst state of these checks (`not_enough_data` counts a
 
 | Check | Degraded | Problem |
 |---|---|---|
-| `plan` | the last refresh failed | no successful plan for 30 minutes |
+| `plan` | the last refresh failed (control follows the last plan that succeeded, for up to 2 hours) | no successful plan for 30 minutes |
 | `soc` | not reported for an hour while the plan moves the battery 10 points or more in the coming hour | not a state of charge (unavailable, out of range) |
 | `prices` | no prices for tomorrow after 15:00 local time, or the price sensor has none and the published EnergyZero prices fill in (see `docs/price.md`) | no price for now, neither from the sensor nor published |
 | `tariff` | the price sensor's prices follow `a × wholesale + b` with other values than the Tariff settings have, by more than 0.002 per kWh on average: prices the sensor doesn't have yet are off by that much, which shows as a step where its prices end. The detail gives both; put the sensor's values in the Tariff settings | – |
 | `energy_data` | the newest complete hour of energy statistics ended more than 3 hours ago | more than 24 hours ago |
+| `weather` | the weather forecast, fetched every hour, not fetched for 3 hours: the plan runs on the older forecast. After 24 hours without one, planning fails | – |
 | `wholesale` (EnergyZero only) | not fetched for 24 hours | – |
 | `price_drivers` (EnergyZero only) | the wind and solar forecast at the price reference points not fetched for 24 hours: the cached forecast is used as far as it reaches, and unpublished prices beyond it fall back to the plain profile (see `docs/price.md`) | – |
 | `forecast_inputs` | the engine had to guess (weather ending early, missing load profile, missing price forecast; the price fallback is expected without a wholesale source) | – |
-| `control` (with a script) | – | the script failed, or the safe mode was sent |
+| `control` (with a script) | – (ok with the detail "following the plan made … ago" while planning fails) | the script failed, or the safe mode was sent |
 | `history` | recording or the review failed | – |
 | `load_forecast`, `solar_forecast` | day-ahead RMSE over 7 days worse than persistence | – |
 | `soc_tracking` | above 5 points per hour over 7 days | – |
 | `coverage` | PV planes without solar energy statistics (no load, no savings), or no battery charge/discharge statistics (no savings) | – |
 
-After a start, the first plan runs once Home Assistant has started. Until it is done, for at most 30 minutes, the checks of what it fetches, records or sends (`plan`, `energy_data`, `wholesale`, `price_drivers`, `control`) are ok with the detail "waiting for the first plan".
+After a start, the first plan runs once Home Assistant has started. Until it is done, for at most 30 minutes, the checks of what it fetches, records or sends (`plan`, `energy_data`, `weather`, `wholesale`, `price_drivers`, `control`) are ok with the detail "waiting for the first plan".
 
 The `tariff` check fits a line through the hours that have both a price from the sensor (the mean of its quarter hours) and a wholesale price; the plan's `inputs.tariff_fit` holds the result. It needs 12 such hours, and it says nothing when the line doesn't fit within 0.002 per kWh, as with a sensor from another market or a contract that isn't linear in the wholesale price. It can't check the export tariff: the sensor has import prices only.
 

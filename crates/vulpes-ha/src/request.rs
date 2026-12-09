@@ -41,9 +41,16 @@ pub const PRICE_DRIVERS_PAST_REFRESH_S: f64 = 24.0 * 3600.0;
 /// The weather forecast at the price reference points is fetched again after
 /// this long, like the wholesale prices.
 pub const PRICE_DRIVERS_AHEAD_REFRESH_S: f64 = 6.0 * 3600.0;
+/// The weather forecast for the plan is fetched again after this long: the
+/// models bring a new run about once an hour, and the plans in between run on
+/// the cached forecast, without the network.
+pub const WEATHER_REFRESH_S: f64 = 3600.0;
+/// A cached weather forecast older than this is not planned on any more: by
+/// then it no longer reaches the end of the horizon, and its nearest hours
+/// have long been replaced by better ones.
+pub const WEATHER_MAX_AGE_S: f64 = 24.0 * 3600.0;
 /// After a plan update on request (the `update_plan` action), further requests wait
-/// this long and then run once: each plan fetches the weather, and a price sensor
-/// often updates several times in a row.
+/// this long and then run once: a price sensor often updates several times in a row.
 pub const UPDATE_COOLDOWN_S: f64 = 30.0;
 /// Forecast days at the price reference points: the horizon from now, from
 /// the start of today (UTC).
@@ -63,8 +70,9 @@ pub fn stats_start(now: f64) -> i64 {
 /// `soc_state`, the price entity's attributes as ordered `price_attributes`
 /// pairs with `price_unit`, hourly energy `stats` per statistic, the
 /// `wholesale` history, and `price_drivers` (`past` and `ahead` rows from
-/// `vulpes_ems.price_drivers`, each null when not fetched). An optional
-/// `weather` list replaces the forecast fetch (tests, offline use).
+/// `vulpes_ems.price_drivers`, each null when not fetched). `weather` is the
+/// forecast from `vulpes_ems.weather_forecast`, which the integration caches
+/// (see [`weather_fetch`]); without it the engine fetches the forecast itself.
 ///
 /// Returns the engine's plan with each slot's mode split into the Vulpes
 /// mode and its `pv_off` / `no_export` flags, the same for `summary.mode_now`,
@@ -508,6 +516,35 @@ pub fn wholesale_merge(req: &Value) -> Result<Value> {
     Ok(Value::Array(
         prices.range(window_ts..).map(|(t, p)| json!([t, p])).collect(),
     ))
+}
+
+/// Whether to fetch the weather forecast for the plan now. `req` holds `now`,
+/// `lat` and `lon`, `fetched_at` (Unix seconds of the last successful fetch,
+/// or null) and `cached_for` (the `request` of that fetch, or null).
+///
+/// Returns `request`, which goes to `vulpes_ems.weather_forecast` as is;
+/// `fetch`, true when there is no forecast for this request yet or it is
+/// [`WEATHER_REFRESH_S`] old; and `cache_usable`, whether the cached forecast
+/// may be planned on when this fetch fails: it is for this request and at
+/// most [`WEATHER_MAX_AGE_S`] old. A cache for another request (the location
+/// changed) counts as no cache.
+pub fn weather_fetch(req: &Value) -> Result<Value> {
+    let now = req_num(req, "now")?;
+    let request = json!({
+        // Rounded to ~1 km in the core before any external request.
+        "location": {"lat": req_num(req, "lat")?, "lon": req_num(req, "lon")?},
+        "horizon_h": HORIZON_HOURS,
+    });
+    let age = req
+        .get("fetched_at")
+        .and_then(as_f64)
+        .filter(|_| req.get("cached_for") == Some(&request))
+        .map(|at| now - at);
+    Ok(json!({
+        "fetch": age.is_none_or(|a| a >= WEATHER_REFRESH_S),
+        "cache_usable": age.is_some_and(|a| a <= WEATHER_MAX_AGE_S),
+        "request": request,
+    }))
 }
 
 /// Whether to fetch weather at the price reference points now, and what:
@@ -1146,6 +1183,56 @@ mod tests {
             json!([[w, 0.1]])
         );
         assert!(wholesale_merge(&json!({"cached": []})).is_err());
+    }
+
+    #[test]
+    fn weather_is_fetched_once_an_hour_and_the_cache_bridges_failures() {
+        let now = 1_794_139_200.0;
+        let ask = |fetched_at: Value, cached_for: Value| {
+            weather_fetch(&json!({
+                "now": now, "lat": 52.1, "lon": 5.2, "fetched_at": fetched_at, "cached_for": cached_for,
+            }))
+            .unwrap()
+        };
+        // Nothing cached: fetch, and there is nothing to fall back on.
+        let first = ask(Value::Null, Value::Null);
+        assert_eq!(
+            first,
+            json!({
+                "fetch": true, "cache_usable": false,
+                "request": {"location": {"lat": 52.1, "lon": 5.2}, "horizon_h": HORIZON_HOURS},
+            })
+        );
+        // The request parses as the engine's `WeatherRequest`.
+        let parsed: vulpes_engine::WeatherRequest = serde_json::from_value(first["request"].clone()).unwrap();
+        assert_eq!((parsed.location.lat, parsed.horizon_h), (52.1, HORIZON_HOURS));
+        let request = first["request"].clone();
+        let state = |age: f64| {
+            let r = ask(json!(now - age), request.clone());
+            (r["fetch"] == true, r["cache_usable"] == true)
+        };
+        // The plans of the next three quarter hours run on the cache.
+        assert_eq!(state(0.0), (false, true));
+        assert_eq!(state(2700.0), (false, true));
+        assert_eq!(state(WEATHER_REFRESH_S - 1.0), (false, true));
+        // After an hour it is fetched again; when that fails, the cache still serves.
+        assert_eq!(state(WEATHER_REFRESH_S), (true, true));
+        assert_eq!(state(WEATHER_MAX_AGE_S), (true, true));
+        assert_eq!(state(WEATHER_MAX_AGE_S + 1.0), (true, false));
+        // A cache for another location is no cache.
+        let moved = json!({"location": {"lat": 48.0, "lon": 11.0}, "horizon_h": HORIZON_HOURS});
+        let r = ask(json!(now - 60.0), moved);
+        assert_eq!((&r["fetch"], &r["cache_usable"]), (&json!(true), &json!(false)));
+        // A fetch time without the request it was for doesn't count either.
+        let r = ask(json!(now - 60.0), Value::Null);
+        assert_eq!((&r["fetch"], &r["cache_usable"]), (&json!(true), &json!(false)));
+        // The cached request compares equal after a trip through JSON text (Python keeps it).
+        let text: Value = serde_json::from_str(&request.to_string()).unwrap();
+        let r = ask(json!(now - 60.0), text);
+        assert_eq!((&r["fetch"], &r["cache_usable"]), (&json!(false), &json!(true)));
+        // Missing inputs are errors, not a silent fetch somewhere else.
+        assert!(weather_fetch(&json!({"now": now, "lat": 52.1})).is_err());
+        assert!(weather_fetch(&json!({"lat": 52.1, "lon": 5.2})).is_err());
     }
 
     #[test]

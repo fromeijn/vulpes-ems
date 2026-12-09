@@ -5,12 +5,14 @@
 
 use crate::Result;
 use crate::cfg::{Cfg, as_f64, obj, req_num, truthy};
+use crate::control::plan_age;
 use crate::inputs::{attribute_pairs, parse_price_attributes, soc_value};
 use crate::time::zone;
 use chrono::{DateTime, Timelike};
 use serde_json::{Value, json};
 
-/// A plan older than this (s) counts as no plan; control falls back after the same time.
+/// Without a successful plan for this long (s), planning is a problem. Control keeps
+/// following the last plan for longer (`control::STALE_AFTER_S`).
 pub const NO_PLAN_S: f64 = 1800.0;
 /// A SOC sensor that reported nothing for this long (s) is suspect...
 pub const SOC_SILENT_S: f64 = 3600.0;
@@ -21,6 +23,9 @@ pub const PRICES_TOMORROW_HOUR: u32 = 15;
 /// Energy statistics whose newest complete hour ended this long ago (s) are late / stopped.
 pub const ENERGY_LATE_S: f64 = 3.0 * 3600.0;
 pub const ENERGY_STOPPED_S: f64 = 24.0 * 3600.0;
+/// The weather forecast is fetched every hour (`request::WEATHER_REFRESH_S`); not
+/// fetched for this long (s), the plan runs on an older forecast.
+pub const WEATHER_OLD_S: f64 = 3.0 * 3600.0;
 /// Wholesale prices not refreshed for this long (s).
 pub const WHOLESALE_OLD_S: f64 = 24.0 * 3600.0;
 /// The tariff check needs this many hours with a sensor price and a wholesale price.
@@ -131,8 +136,8 @@ fn price_drivers_check(age: Option<f64>, plan: Option<&Value>) -> Value {
 /// `started_at`, `refresh_ok`, `last_success` and `refresh_error` of the
 /// planner, the `plan`, `soc_state` with `soc_last_changed` and
 /// `soc_last_reported`, `price_attributes` with `price_unit`,
-/// `wholesale_fetched_at`, `price_drivers_fetched_at` (the last forecast at
-/// the price reference points), `newest_energy_ts`, `active`, `control_script`,
+/// `weather_fetched_at`, `wholesale_fetched_at`, `price_drivers_fetched_at`
+/// (the last forecast at the price reference points), `newest_energy_ts`, `active`, `control_script`,
 /// `last_command`, `last_error`, `script_failures`, `history_error`,
 /// `review_error` and the review's `review_checks`.
 pub fn health(snap: &Value) -> Result<Value> {
@@ -290,6 +295,21 @@ pub fn health(snap: &Value) -> Result<Value> {
         Some(_) => check("energy_data", OK, ""),
     });
 
+    // The weather forecast the plan runs on.
+    checks.push(match num("weather_fetched_at").map(|t| now - t) {
+        Some(age) if age <= WEATHER_OLD_S => check("weather", OK, ""),
+        Some(age) => check(
+            "weather",
+            DEGRADED,
+            format!(
+                "weather forecast last fetched {} ago; the plan uses that forecast",
+                minutes(age)
+            ),
+        ),
+        None if waiting => pending("weather"),
+        None => check("weather", DEGRADED, "not fetched yet"),
+    });
+
     // Wholesale prices, when used.
     if cfg.get("wholesale_source").and_then(Value::as_str) == Some("energyzero") {
         checks.push(match num("wholesale_fetched_at").map(|t| now - t) {
@@ -340,6 +360,15 @@ pub fn health(snap: &Value) -> Result<Value> {
             .is_none_or(|c| !c.is_object() || truthy(c.get("fallback")))
         {
             check("control", PROBLEM, "no usable plan: the safe mode was sent")
+        } else if !truthy(snap.get("refresh_ok"))
+            && let Some(age) = plan.and_then(|p| plan_age(p, now))
+        {
+            // The last planning run failed: the command came from the plan before it.
+            check(
+                "control",
+                OK,
+                format!("following the plan made {} ago", minutes(age)),
+            )
         } else {
             check("control", OK, "")
         });
@@ -410,6 +439,7 @@ mod tests {
             "plan": plan(52.0, vec![]),
             "soc_state": "50", "soc_last_changed": NOW - 600.0, "soc_last_reported": NOW - 60.0,
             "price_attributes": prices(NOW - 13.0 * 3600.0, 36), "price_unit": "EUR/kWh",
+            "weather_fetched_at": NOW - 900.0,
             "wholesale_fetched_at": NOW - 3600.0, "price_drivers_fetched_at": NOW - 3600.0,
             "newest_energy_ts": NOW - 2.0 * 3600.0,
             "active": true, "control_script": "script.x", "last_command": {"fallback": false},
@@ -554,6 +584,7 @@ mod tests {
             with(
                 json!({"refresh_ok": true, "last_success": null, "refresh_error": null,
                         "plan": null, "started_at": NOW - since, "newest_energy_ts": null,
+                        "weather_fetched_at": null,
                         "wholesale_fetched_at": null, "price_drivers_fetched_at": null,
                         "last_command": null}),
             )
@@ -561,7 +592,14 @@ mod tests {
         let h = pending(30.0);
         // Only what the first plan fetches, records or sends waits; the SOC and price
         // sensors are checked as always.
-        for name in ["plan", "energy_data", "wholesale", "price_drivers", "control"] {
+        for name in [
+            "plan",
+            "energy_data",
+            "weather",
+            "wholesale",
+            "price_drivers",
+            "control",
+        ] {
             let c = h["checks"]
                 .as_array()
                 .unwrap()
@@ -785,6 +823,59 @@ mod tests {
             state_of(&with(json!({"plan": plan(52.0, fallback)})), "forecast_inputs"),
             "degraded"
         );
+    }
+
+    fn detail_of(h: &Value, name: &str) -> String {
+        h["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["check"] == name)
+            .unwrap()["detail"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn weather_forecast_age() {
+        let fresh = with(json!({"weather_fetched_at": NOW - WEATHER_OLD_S}));
+        assert_eq!(state_of(&fresh, "weather"), "ok");
+        let old = with(json!({"weather_fetched_at": NOW - WEATHER_OLD_S - 1.0}));
+        assert_eq!(state_of(&old, "weather"), "degraded");
+        assert_eq!(
+            detail_of(&old, "weather"),
+            "weather forecast last fetched 3 h ago; the plan uses that forecast"
+        );
+        assert_eq!(old["status"], "degraded");
+        let never = with(json!({"weather_fetched_at": null}));
+        assert_eq!(state_of(&never, "weather"), "degraded");
+        assert_eq!(detail_of(&never, "weather"), "not fetched yet");
+        // Checked without a wholesale source too: every plan needs the weather.
+        let no_wholesale = with(json!({"cfg": {}, "weather_fetched_at": null}));
+        assert_eq!(state_of(&no_wholesale, "weather"), "degraded");
+    }
+
+    /// A failed planning run leaves control on the plan before it: that is not a
+    /// control problem, and the check says which plan is followed.
+    #[test]
+    fn control_on_an_earlier_plan_after_a_failed_run() {
+        let mut p = plan(52.0, vec![]);
+        p["planned_at"] = json!(NOW - 920.0);
+        let h = with(json!({
+            "refresh_ok": false, "refresh_error": "planning failed: weather forecast unavailable",
+            "last_success": NOW - 920.0, "plan": p,
+        }));
+        assert_eq!(state_of(&h, "plan"), "degraded");
+        assert_eq!(state_of(&h, "control"), "ok");
+        assert_eq!(detail_of(&h, "control"), "following the plan made 15 min ago");
+        // Too old to follow: the safe command went out.
+        let safe = with(json!({
+            "refresh_ok": false, "last_success": NOW - 9000.0, "last_command": {"fallback": true},
+        }));
+        assert_eq!(state_of(&safe, "control"), "problem");
+        // A run that succeeded says nothing about the plan's age.
+        assert_eq!(detail_of(&health(&snap()).unwrap(), "control"), "");
     }
 
     #[test]

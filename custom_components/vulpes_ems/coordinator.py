@@ -73,6 +73,11 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Wind and solar at the price reference points: day-ahead history and forecast.
         self._drivers: dict[str, list | None] = {"past": None, "ahead": None}
         self._drivers_fetched: dict[str, float | None] = {"past": None, "ahead": None}
+        # The weather forecast the plans run on, fetched about once an hour, and the
+        # request it was fetched with.
+        self._weather: list[dict[str, float]] | None = None
+        self._weather_fetched: float | None = None
+        self._weather_for: dict[str, Any] | None = None
         self._stats: dict[str, list] = {}
         # Agreement with the user's mode entity today, counted from the history file.
         self.agree = 0
@@ -194,6 +199,7 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "soc_last_reported": soc.last_reported.timestamp() if soc else None,
             "price_attributes": list(price.attributes.items()) if price else None,
             "price_unit": price.attributes.get("unit_of_measurement") if price else None,
+            "weather_fetched_at": self._weather_fetched,
             "wholesale_fetched_at": self._wholesale_fetched,
             "price_drivers_fetched_at": self._drivers_fetched["ahead"],
             "newest_energy_ts": self.newest_energy_ts,
@@ -256,7 +262,9 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cfg": cfg,
             "now": dt_util.utcnow().timestamp(),
             "timezone": str(self.hass.config.time_zone),
-            "plan": self.data if self.last_update_success else None,
+            # After a failed run this is the last plan that succeeded; Rust records it
+            # only while control still follows it.
+            "plan": self.data,
             "soc_state": soc.state if soc else None,
             "mode_state": mode.state if mode else None,
             "active": self._controlling,
@@ -328,18 +336,18 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.update_health()  # Status and repairs follow at once; notifies the listeners
 
     async def async_apply(self) -> None:
-        """Run the control script for the current slot, or the safe command without a usable plan."""
+        """Run the control script for the current slot, or the safe command without a usable plan.
+
+        After a failed planning run `self.data` is still the last plan that succeeded:
+        Rust follows it until it is too old.
+        """
         if self._closed or not self.active or not self.control_script:
             return
-        cmd = ha(
-            "command",
-            cfg=self.cfg,
-            plan=self.data,
-            now=dt_util.utcnow().timestamp(),
-            failed=not self.last_update_success,
-        )
+        cmd = ha("command", cfg=self.cfg, plan=self.data, now=dt_util.utcnow().timestamp())
         if cmd["fallback"]:
             _LOGGER.warning("No usable plan; sending the safe mode (%s) to %s", cmd["mode"], self.control_script)
+        elif not self.last_update_success:
+            _LOGGER.warning("Planning failed; following the last plan (%s) with %s", cmd["mode"], self.control_script)
         await self._async_run_script(cmd)
 
     async def _async_run_script(self, cmd: dict[str, Any]) -> None:
@@ -449,6 +457,35 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._drivers_fetched["ahead"] = now.timestamp()
         return self._drivers
 
+    async def _weather_forecast(self, now: datetime) -> list[dict[str, float]]:
+        """The weather forecast for the plan: fetched about once an hour, cached in between.
+
+        A fetch that fails leaves the cached forecast in use while Rust says it is still
+        usable; without one there is nothing to plan on.
+        """
+        fetch = ha(
+            "weather_fetch",
+            now=now.timestamp(),
+            lat=self.hass.config.latitude,
+            lon=self.hass.config.longitude,
+            fetched_at=self._weather_fetched,
+            cached_for=self._weather_for,
+        )
+        if fetch["fetch"]:
+            try:
+                raw = await self.hass.async_add_executor_job(vulpes_ems.weather_forecast, dumps(fetch["request"]))
+            except ValueError as err:
+                if not fetch["cache_usable"]:
+                    raise UpdateFailed(str(err)) from err
+                _LOGGER.warning("Weather forecast unavailable, keeping cached data: %s", err)
+            else:
+                self._weather = json.loads(raw)
+                self._weather_fetched = now.timestamp()
+                self._weather_for = fetch["request"]
+        if self._weather is None:  # Rust asks for a fetch whenever nothing is cached
+            raise UpdateFailed("weather forecast unavailable")
+        return self._weather
+
     async def _async_update_data(self) -> dict[str, Any]:
         cfg = self.cfg
         now = dt_util.utcnow()
@@ -471,6 +508,10 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         took["published prices"], t = time.monotonic() - t, time.monotonic()
         drivers = await self._price_drivers(cfg, now)
         took["price drivers"], t = time.monotonic() - t, time.monotonic()
+        try:
+            weather = await self._weather_forecast(now)
+        finally:
+            took["weather"], t = time.monotonic() - t, time.monotonic()
         request = {
             "cfg": cfg,
             "now": now.timestamp(),
@@ -485,13 +526,14 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "wholesale": wholesale,
             "published": published,
             "price_drivers": drivers,
+            "weather": weather,
         }
         try:
             raw = await self.hass.async_add_executor_job(vulpes_ems.plan_ha, dumps(request))
         except ValueError as err:
             raise UpdateFailed(str(err)) from err
         finally:
-            took["plan (weather and optimizer)"] = time.monotonic() - t
+            took["plan"] = time.monotonic() - t
             _LOGGER.debug("Planning took %s", ", ".join(f"{k} {v:.1f} s" for k, v in took.items()))
         self.last_success_ts = now.timestamp()
         return json.loads(raw)

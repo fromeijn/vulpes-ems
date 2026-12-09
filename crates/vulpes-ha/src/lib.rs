@@ -130,12 +130,7 @@ pub const OPS: &[(&str, Op)] = &[
     ("energy_ids", |r| Ok(json!(settings::energy_ids(obj(r, "cfg")?)))),
     ("command", |r| {
         let plan = r.get("plan").filter(|p| !p.is_null());
-        Ok(control::command(
-            obj(r, "cfg")?,
-            plan,
-            req_num(r, "now")?,
-            truthy(r.get("failed")),
-        ))
+        Ok(control::command(obj(r, "cfg")?, plan, req_num(r, "now")?))
     }),
     ("safe_command", |r| {
         let fallback = r.get("fallback").is_none_or(|f| truthy(Some(f)));
@@ -215,6 +210,7 @@ pub const OPS: &[(&str, Op)] = &[
     }),
     ("wholesale_fetch", request::wholesale_fetch),
     ("wholesale_merge", request::wholesale_merge),
+    ("weather_fetch", request::weather_fetch),
     ("price_drivers_fetch", request::price_drivers_fetch),
     ("price_drivers_merge", request::price_drivers_merge),
     ("published_fetch", request::published_fetch),
@@ -276,7 +272,8 @@ pub fn export_history_json(path: &str, request: &str) -> Result<String> {
     Ok(history::export_ha(path, &serde_json::from_str(request)?)?.to_string())
 }
 
-/// Plan with Home Assistant inputs (see [`request::plan_ha`]). May fetch weather.
+/// Plan with Home Assistant inputs (see [`request::plan_ha`]). Fetches the weather
+/// forecast when the request has none.
 pub fn plan_ha_json(request: &str) -> Result<String> {
     Ok(request::plan_ha(&serde_json::from_str(request)?)?.to_string())
 }
