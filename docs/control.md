@@ -97,6 +97,18 @@ vulpes_control:
             entity_id: number.solis_backflow_power
           data:
             value: "{{ export_w }}"
+    # The inverter's own export switch: off unless this slot discharges to the grid or the plan
+    # exports solar surplus. Also written only when it changes.
+    - variables:
+        export_switch: switch.solis_allow_export_switch_under_self_generation_and_self_use
+        allow_export: >-
+          {{ mode == 'discharge'
+             or (not no_export and (planned_grid_w | default(0, true) | int(0)) < 0) }}
+    - if: "{{ is_state(export_switch, 'on') != allow_export }}"
+      then:
+        - action: "switch.turn_{{ 'on' if allow_export else 'off' }}"
+          target:
+            entity_id: "{{ export_switch }}"
     - choose:
         - conditions: "{{ mode == 'charge' }}"
           sequence:
@@ -170,7 +182,8 @@ Notes:
                     pv_shutdown: "{{ pv_off }}"
                     failsafe_minutes: 20
     ```
-- **Zero export:** on some models the "allow export" switch doesn't stop export in self-use. The feed-in limit (`Backflow Power`, with the grid feed-in limit switch on) does. Check it once: with `no_export: true` the export should drop to zero.
+- **Allow-export switch:** with "Allow export switch under self-generation and self-use" off, the inverter accepts a `grid_export` dispatch (dispatch active, power target set) but exports nothing: the battery only covers the house. So `discharge` needs the switch on. The example keeps it off otherwise and turns it on only for `discharge` and for slots where the plan itself exports (`planned_grid_w` below zero). The price of that: solar surplus the plan didn't expect is not exported until the next plan sees the full battery. If you'd rather export every surplus, leave the switch on and remove those two steps.
+- **Zero export:** on some models the allow-export switch alone doesn't stop solar export in self-use. The feed-in limit (`Backflow Power`, with the grid feed-in limit switch on) does, so `no_export` uses that. Check it once: with `no_export: true` the export should drop to zero.
 - The dispatch action leaves `pv_shutdown` and `allow_grid_charge` unchanged when they're omitted, so the script always passes `pv_shutdown`, and every mode other than `charge` turns grid charging off.
 - Turn off other automations that call `solis_dispatch` or `solis_dispatch_stop`; they cancel Vulpes's dispatch.
 - After the first `solis_dispatch_stop`, check that the inverter's normal settings are back, including solar power.
