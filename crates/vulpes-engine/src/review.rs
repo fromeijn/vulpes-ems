@@ -4,7 +4,10 @@
 //!
 //! Costs are settled per complete local day with [`vulpes_opt::slot_cost`],
 //! and the counterfactuals run through [`vulpes_opt::step`], the one slot
-//! physics shared with the optimizer and the CLI replay.
+//! physics shared with the optimizer and the CLI replay. The counterfactuals
+//! run on from one complete day into the next ([`Carry`]): a battery in plain
+//! self-consumption, and one that follows the plan, each with its own state
+//! of charge.
 
 use crate::history::{LEAD_DAY_AHEAD_S, LEAD_LATEST_S, open};
 use crate::{Error, ExportTariff, Result};
@@ -129,7 +132,8 @@ pub struct Window {
     pub days: usize,
     /// Share of the window's slots with the Active switch on (%).
     pub active_share_pct: Option<f64>,
-    /// Self-consumption cost minus actual cost, corrected for the energy left in the battery.
+    /// Self-consumption cost minus actual cost, plus the change over the window in the
+    /// value of the energy the battery holds more than the self-consumption one.
     pub saved_actual: Option<f64>,
     /// The same for the plan replayed on measured load and PV.
     pub saved_plan: Option<f64>,
@@ -155,11 +159,40 @@ pub struct DayResult {
     pub date: String,
     pub start: i64,
     pub complete: bool,
+    /// Cost of the self-consumption battery, which runs on from the day before.
     pub cost_baseline: Option<f64>,
     pub cost_actual: Option<f64>,
+    /// Cost of the battery that follows the plan, which runs on from the day before.
     pub cost_plan: Option<f64>,
+    /// The cost difference with the baseline, plus what the lead in stored energy over
+    /// the baseline gained in value during the day (see [`Carry`]).
     pub saved_actual: Option<f64>,
     pub saved_plan: Option<f64>,
+}
+
+/// What a complete day hands to the next: where the simulated batteries ended, and what
+/// the energy ahead of the baseline was worth then.
+///
+/// The baseline and the replayed plan are batteries of their own. Starting each day from
+/// the measured state of charge would hand the baseline, for free, the energy that was
+/// bought the day before for the day to come, and credit it at the terminal value instead
+/// of at the price it then replaces. So both run on, and a day's saving is the cost
+/// difference plus the change in the value of the lead: `lead = (SOC − baseline SOC) ×
+/// terminal value` at the end of the day, less the lead at its start. Over consecutive
+/// days the leads in between cancel, and only the ones at the two ends remain.
+///
+/// The first complete day, and a day after an incomplete one, start both simulations from
+/// the measured state of charge, with no lead.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Carry {
+    /// End of the day (Unix seconds): only a day that starts here continues from it.
+    end: i64,
+    /// State of charge of the self-consumption battery and of the one that follows the plan (Wh).
+    base_wh: f64,
+    plan_wh: f64,
+    /// Value of the energy the measured battery, and the plan's, had more than the baseline's.
+    lead_actual: f64,
+    lead_plan: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -359,7 +392,9 @@ impl Review<'_> {
         (cost, soc)
     }
 
-    fn day(&self, date: NaiveDate, start: i64, end: i64) -> DayResult {
+    /// The costs of the local day `[start, end)`, continuing from `carry` when that is the
+    /// day right before it, and what this day hands on (`None` when it is incomplete).
+    fn day(&self, date: NaiveDate, start: i64, end: i64, carry: Option<Carry>) -> (DayResult, Option<Carry>) {
         let blank = DayResult {
             date: date.to_string(),
             start,
@@ -377,7 +412,7 @@ impl Review<'_> {
         let cap = self.req.battery.capacity_wh;
         let (Some(hours), Some(soc0), Some(soc1)) = (hours, self.data.soc_at(start), self.data.soc_at(end))
         else {
-            return blank;
+            return (blank, None);
         };
         let (soc0, soc1) = (soc0 / 100.0 * cap, soc1 / 100.0 * cap);
         let wear = self.req.battery.wear_cost_per_kwh;
@@ -398,10 +433,19 @@ impl Review<'_> {
                     )
             })
             .sum();
+        // Both simulations go on where the day before left them; after a gap, or on the
+        // first day, they start where the battery was measured.
+        let from = carry.filter(|c| c.end == start).unwrap_or(Carry {
+            end: start,
+            base_wh: soc0,
+            plan_wh: soc0,
+            lead_actual: 0.0,
+            lead_plan: 0.0,
+        });
         let sc = self.self_consume.clone();
-        let (base, base_end) = self.simulate(&hours, soc0, &|_| sc.clone());
-        let (plan, plan_end) = self.simulate(&hours, soc0, &|ts| self.mode_at(ts).clone());
-        // Energy left in the battery is worth the terminal value of the day's last plan.
+        let (base, base_end) = self.simulate(&hours, from.base_wh, &|_| sc.clone());
+        let (plan, plan_end) = self.simulate(&hours, from.plan_wh, &|ts| self.mode_at(ts).clone());
+        // Energy ahead of the baseline is worth the terminal value of the day's last plan.
         let slots = (end - start) / SLOT_S;
         let tv = (0..slots)
             .rev()
@@ -412,16 +456,24 @@ impl Review<'_> {
                     .and_then(|s| s.terminal_value)
             })
             .unwrap_or(0.0);
-        let left = |soc_end: f64| (soc_end - soc1) / 1000.0 * tv;
-        DayResult {
+        let lead = |soc_end: f64| (soc_end - base_end) / 1000.0 * tv;
+        let next = Carry {
+            end,
+            base_wh: base_end,
+            plan_wh: plan_end,
+            lead_actual: lead(soc1),
+            lead_plan: lead(plan_end),
+        };
+        let day = DayResult {
             complete: true,
             cost_baseline: Some(base),
             cost_actual: Some(actual),
             cost_plan: Some(plan),
-            saved_actual: Some(base - actual - left(base_end)),
-            saved_plan: Some(base - plan - (base_end - plan_end) / 1000.0 * tv),
+            saved_actual: Some(base - actual + next.lead_actual - from.lead_actual),
+            saved_plan: Some(base - plan + next.lead_plan - from.lead_plan),
             ..blank
-        }
+        };
+        (day, Some(next))
     }
 
     /// Forecast scores of `var` against measured `actual` over the hours of the local days `spans`.
@@ -675,9 +727,15 @@ fn review_cached(store: &mut Store, req: &ReviewRequest) -> Result<(ReviewRespon
             no_export: false,
         },
     };
+    // In time order: each complete day hands its simulated batteries to the next.
+    let mut carry = None;
     let days: Vec<(NaiveDate, i64, i64, DayResult)> = bounds
         .iter()
-        .map(|&(d, s, e)| (d, s, e, r.day(d, s, e)))
+        .map(|&(d, s, e)| {
+            let (day, next) = r.day(d, s, e, carry);
+            carry = next;
+            (d, s, e, day)
+        })
         .collect();
     let tail = |n: usize| &days[days.len().saturating_sub(n)..];
     let windows = Windows {
@@ -996,6 +1054,164 @@ mod tests {
         // saved = baseline − actual − (sim end − actual end) × value = 0 − (0 − 5 kWh) × 0.2 = 1.0.
         assert!(close(day.saved_actual, 1.0), "{day:?}");
         assert!(close(day.saved_plan, 0.0), "{day:?}");
+    }
+
+    /// Three days of the flat house. In the first night the battery is charged with 5 kWh
+    /// (1 kWh in each of the five hours from midnight); on the second day it covers the
+    /// house for five day hours (06-11 h) and ends empty.
+    fn charged_one_night_used_the_next_day(s: &mut Store, d: &[i64]) {
+        for w in d.windows(2) {
+            write_day(s, w[0], w[1], &|_| "self_consume", 0.0);
+        }
+        let rows = |from: i64, v: f64| (0..5).map(|k| (from + k * HOUR, v)).collect::<Vec<_>>();
+        s.put_samples(keys::GRID_IMPORT, HOUR, &rows(d[0], 2.0)).unwrap();
+        s.put_samples(keys::BATTERY_CHARGE, HOUR, &rows(d[0], 1.0))
+            .unwrap();
+        s.put_samples(keys::SOC, SLOT_S, &[(d[1], 50.0)]).unwrap();
+        s.put_samples(keys::GRID_IMPORT, HOUR, &rows(d[1] + 6 * HOUR, 0.0))
+            .unwrap();
+        s.put_samples(keys::BATTERY_DISCHARGE, HOUR, &rows(d[1] + 6 * HOUR, 1.0))
+            .unwrap();
+    }
+
+    /// Energy bought one day for the next is worth what it replaces there. The baseline keeps
+    /// its own (empty) battery: started from the measured 50 % on the second day, it would get
+    /// those 5 kWh for free, use them at the night price, and the two days would add up to 1.5.
+    #[test]
+    fn energy_carried_into_the_next_day_counts_at_the_price_it_replaces() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d: Vec<i64> = (9..=12).map(|d| midnight_of(2026, 11, d)).collect();
+        charged_one_night_used_the_next_day(&mut s, &d);
+        let resp = review(&mut s, &request(d[3] + HOUR)).unwrap();
+        let days = &resp.days[resp.days.len() - 3..];
+        assert!(days.iter().all(|d| d.complete), "{days:?}");
+        // Day 1: 5 kWh bought at 0.10, in the battery at midnight at the terminal value of 0.20.
+        assert!(
+            close(days[0].cost_baseline, 6.0) && close(days[0].cost_actual, 6.5),
+            "{:?}",
+            days[0]
+        );
+        assert!(close(days[0].saved_actual, -0.5 + 1.0), "{:?}", days[0]);
+        // Day 2: the baseline still imports everything; 5 kWh at 0.30 were not imported, and
+        // the 1.0 the energy was booked at the evening before goes off again.
+        assert!(
+            close(days[1].cost_baseline, 6.0) && close(days[1].cost_actual, 4.5),
+            "{:?}",
+            days[1]
+        );
+        assert!(close(days[1].saved_actual, 1.5 - 1.0), "{:?}", days[1]);
+        assert!(close(days[2].saved_actual, 0.0), "{:?}", days[2]);
+        // Together: 5 kWh bought at 0.10 that replaced 5 kWh at 0.30. The terminal value is gone.
+        let w = &resp.windows.days_7;
+        assert_eq!(w.days, 3);
+        assert!(
+            close(w.saved_actual, 1.0) && close(w.cost_baseline, 18.0),
+            "{w:?}"
+        );
+        // The plan said self-consume throughout: its battery is the baseline's.
+        assert!(close(w.saved_plan, 0.0), "{w:?}");
+    }
+
+    #[test]
+    fn the_totals_follow_the_days_as_they_complete() {
+        let mut s = Store::open_in_memory().unwrap();
+        // An ordinary day first: the totals start once the empty day before the history is
+        // given up, 48 hours after it ended.
+        let d: Vec<i64> = (8..=12).map(|d| midnight_of(2026, 11, d)).collect();
+        write_day(&mut s, d[0], d[1], &|_| "self_consume", 0.0);
+        charged_one_night_used_the_next_day(&mut s, &d[1..]);
+        // Reviewed once a day: each review counts the day that completed, and simulates the
+        // days before it again to know where the baseline's battery stood. The day the
+        // energy was used is counted a review later than the day it was bought.
+        let totals: Vec<f64> = (2..=4)
+            .map(|k| {
+                let resp = review(&mut s, &request(d[k] + HOUR)).unwrap();
+                assert_eq!(resp.totals.since.as_deref(), Some("2026-11-08"));
+                resp.totals.saved_actual.unwrap()
+            })
+            .collect();
+        assert!(
+            close(Some(totals[0]), 0.5) && close(Some(totals[1]), 1.0) && close(Some(totals[2]), 1.0),
+            "{totals:?}"
+        );
+    }
+
+    /// The plan's battery runs on too: what the plan stores one evening, it uses the next day.
+    /// Started from the measured (empty) battery each morning, the stored energy would be
+    /// credited at the terminal value and never used: -1.0 instead of -1.2.
+    #[test]
+    fn the_replayed_plan_keeps_its_own_battery_from_day_to_day() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d: Vec<i64> = (9..=12).map(|d| midnight_of(2026, 11, d)).collect();
+        // A poor plan, for clear numbers: fill the battery in the last five hours of day 1.
+        let evening = d[1] - 5 * HOUR..d[1];
+        for w in d.windows(2) {
+            write_day(
+                &mut s,
+                w[0],
+                w[1],
+                &|ts| {
+                    if evening.contains(&ts) {
+                        "charge"
+                    } else {
+                        "self_consume"
+                    }
+                },
+                0.0,
+            );
+        }
+        let resp = review(&mut s, &request(d[3] + HOUR)).unwrap();
+        let days = &resp.days[resp.days.len() - 3..];
+        // Day 1: 19 hours of the house (0.6 + 3.9), then 3 kW for 5 hours at 0.30; 10 kWh stored.
+        assert!(close(days[0].cost_plan, 9.0), "{:?}", days[0]);
+        assert!(close(days[0].saved_plan, 6.0 - 9.0 + 10.0 * 0.2), "{:?}", days[0]);
+        // Day 2: the battery covers the first 10 hours; 14 hours at 0.30 are imported.
+        assert!(close(days[1].cost_plan, 4.2), "{:?}", days[1]);
+        assert!(close(days[1].saved_plan, 6.0 - 4.2 - 2.0), "{:?}", days[1]);
+        assert!(
+            close(days[2].cost_plan, 6.0) && close(days[2].saved_plan, 0.0),
+            "{:?}",
+            days[2]
+        );
+        // 10 kWh bought at 0.30 that replaced 6 kWh at 0.10 and 4 kWh at 0.30.
+        assert!(close(resp.windows.days_7.saved_plan, -1.2));
+        // The measured battery did nothing, like the baseline's.
+        assert!(close(resp.windows.days_7.saved_actual, 0.0));
+    }
+
+    #[test]
+    fn after_an_incomplete_day_the_simulations_start_from_the_measured_soc() {
+        let d: Vec<i64> = (9..=12).map(|d| midnight_of(2026, 11, d)).collect();
+        // Day 1 ends with 5 kWh measured in the battery; from then on it stays at 50 %.
+        let history = |with_day_2: bool| {
+            let mut s = Store::open_in_memory().unwrap();
+            write_day(&mut s, d[0], d[1], &|_| "self_consume", 0.0);
+            if with_day_2 {
+                write_day(&mut s, d[1], d[2], &|_| "self_consume", 50.0);
+            }
+            write_day(&mut s, d[2], d[3], &|_| "self_consume", 50.0);
+            s.put_samples(keys::SOC, SLOT_S, &[(d[1], 50.0)]).unwrap();
+            let resp = review(&mut s, &request(d[3] + HOUR)).unwrap();
+            resp.days[resp.days.len() - 3..].to_vec()
+        };
+        // Three days in a row: the baseline's battery stays empty, and the lead of 5 kWh
+        // (1.0 at the terminal value) is booked once, on the day it appeared.
+        let run = history(true);
+        assert!(run.iter().all(|d| d.complete), "{run:?}");
+        assert!(run.iter().all(|d| close(d.cost_baseline, 6.0)), "{run:?}");
+        let saved: Vec<f64> = run.iter().map(|d| d.saved_actual.unwrap()).collect();
+        assert!(
+            close(Some(saved[0]), 1.0) && close(Some(saved[1]), 0.0) && close(Some(saved[2]), 0.0),
+            "{saved:?}"
+        );
+        // Without day 2 nothing is known about the night between: day 3 starts like a first
+        // day, from the measured 50 %. The baseline uses those 5 kWh in the night (0.5), and
+        // the measured battery still has them in the evening (1.0).
+        let gap = history(false);
+        assert!(gap[0].complete && !gap[1].complete && gap[2].complete, "{gap:?}");
+        assert!(close(gap[0].saved_actual, 1.0), "{:?}", gap[0]);
+        assert!(close(gap[2].cost_baseline, 5.5), "{:?}", gap[2]);
+        assert!(close(gap[2].saved_actual, 5.5 - 6.0 + 1.0), "{:?}", gap[2]);
     }
 
     #[test]
