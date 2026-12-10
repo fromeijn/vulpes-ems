@@ -15,4 +15,5 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 vulpes-core.workspace = true
 vulpes-engine.workspace = true
+vulpes-load.workspace = true
 vulpes-price.workspace = true

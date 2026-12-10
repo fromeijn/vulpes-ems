@@ -14,7 +14,7 @@ pub mod time;
 mod types;
 
 pub use calibrate::calibrate;
-pub use engine::{plan, weather};
+pub use engine::{plan, temperature_history, weather};
 pub use types::*;
 
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +61,14 @@ pub fn weather_json(request: &str) -> Result<String> {
     serde_json::to_string(&resp).map_err(|e| Error::Request(e.to_string()))
 }
 
+/// JSON entry point: `request` is a [`TemperatureRequest`], the result the list of
+/// `[hour_start, °C]` pairs for [`PlanRequest::temperature_history`]. Fetches from Open-Meteo.
+pub fn temperature_history_json(request: &str) -> Result<String> {
+    let req: TemperatureRequest = serde_json::from_str(request).map_err(|e| Error::Request(e.to_string()))?;
+    let resp = guarded(|| temperature_history(&req))?;
+    serde_json::to_string(&resp).map_err(|e| Error::Request(e.to_string()))
+}
+
 /// JSON entry point: `request` is a [`CalibrateRequest`], the result a [`CalibrateResponse`].
 pub fn calibrate_json(request: &str) -> Result<String> {
     let req: CalibrateRequest = serde_json::from_str(request).map_err(|e| Error::Request(e.to_string()))?;
@@ -89,6 +97,24 @@ mod tests {
         assert!(err.to_string().contains("horizon_h"), "{err}");
         let err = weather_json(r#"{"location": {"lat": 52.0}}"#).unwrap_err();
         assert!(matches!(err, Error::Request(_)), "{err}");
+    }
+
+    #[test]
+    fn temperature_history_json_rejects_a_bad_request_without_fetching() {
+        let err = temperature_history_json("not json").unwrap_err();
+        assert!(matches!(err, Error::Request(_)), "{err}");
+        let location = r#""location": {"lat": 52.0, "lon": 5.0}"#;
+        let err = temperature_history_json(&format!("{{{location}}}")).unwrap_err();
+        assert!(matches!(err, Error::Request(_)), "{err}");
+        let backwards = format!(r#"{{{location}, "start": "2026-11-02", "end": "2026-11-01"}}"#);
+        let err = temperature_history_json(&backwards).unwrap_err();
+        assert!(err.to_string().contains("start 2026-11-02 is after end"), "{err}");
+        let misspelled =
+            format!(r#"{{{location}, "start": "2026-11-01", "end": "2026-11-02", "model": "x"}}"#);
+        assert!(matches!(
+            temperature_history_json(&misspelled),
+            Err(Error::Request(_))
+        ));
     }
 
     #[test]

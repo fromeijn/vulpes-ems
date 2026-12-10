@@ -1083,6 +1083,7 @@ dependencies = [
  "thiserror",
  "vulpes-core",
  "vulpes-engine",
+ "vulpes-load",
  "vulpes-price",
 ]
 

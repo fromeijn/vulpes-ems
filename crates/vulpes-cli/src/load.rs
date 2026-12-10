@@ -6,7 +6,7 @@ use chrono_tz::Tz;
 use std::collections::HashMap;
 use vulpes_core::{ErrorStats, SeriesKind, Store, keys};
 use vulpes_load::reconstruct::Balance;
-use vulpes_load::temperature::{Correction, DegreeBases, Sample};
+use vulpes_load::temperature::{Correction, DegreeBases, FIT_DAYS, RIDGE, Sample};
 use vulpes_load::{Country, ProfileForecaster, ProfileOptions};
 
 use crate::solar::Weeks;
@@ -343,7 +343,7 @@ fn methods() -> Vec<Method> {
         profile("level 14 d beyond 20%", d, Some(beyond(14, 0.20)), false),
         profile("level 14 d beyond 15% + temp.", d, Some(beyond(14, 0.15)), true),
         Method {
-            fit_days: Some(TEMPERATURE_FIT_DAYS),
+            fit_days: Some(FIT_DAYS),
             ..profile("temperature, fitted on 28 d", d, None, true)
         },
     ]
@@ -372,55 +372,6 @@ pub(crate) fn level(profile: &ProfileForecaster, actual: &HashMap<i64, f64>, unt
         return 1.0;
     }
     (measured / forecast).clamp(LEVEL_BOUNDS.0, LEVEL_BOUNDS.1)
-}
-
-/// Days of past errors the temperature correction is fitted on when it has no
-/// longer record: what a host with two months of load history can use.
-pub(crate) const TEMPERATURE_FIT_DAYS: i64 = 28;
-
-/// The profile's forecast for hour `h` and how much warmer and colder (cooling and
-/// heating degree-hours) a temperature of `temp` is than the reference days the forecast
-/// used, by `history`. `None` without a forecast or without those days' temperatures.
-pub(crate) fn temperature_anomaly(
-    profile: &ProfileForecaster,
-    history: &HashMap<i64, f64>,
-    h: i64,
-    temp: f64,
-) -> Option<(f64, f64, f64)> {
-    let bases = DegreeBases::default();
-    let cdh = |t: i64| history.get(&t).map(|&x| bases.cdh(x));
-    let hdh = |t: i64| history.get(&t).map(|&x| bases.hdh(x));
-    match (profile.forecast_with(h, &cdh), profile.forecast_with(h, &hdh)) {
-        (Some((v, Some(c_ref))), Some((_, Some(h_ref)))) => {
-            Some((v, bases.cdh(temp) - c_ref, bases.hdh(temp) - h_ref))
-        }
-        _ => None,
-    }
-}
-
-/// The temperature correction of `profile`, fitted on its errors in the `days` before
-/// `until`: for each of those hours, what the profile said from the days before it, what
-/// was measured, and the hour's temperature against its reference days.
-pub(crate) fn temperature_fit(
-    profile: &ProfileForecaster,
-    actual: &HashMap<i64, f64>,
-    history: &HashMap<i64, f64>,
-    until: i64,
-    days: i64,
-) -> Correction {
-    let samples: Vec<Sample> = (1..=days * 24)
-        .map(|k| until - k * 3600)
-        .filter_map(|h| {
-            let (a, temp) = (actual.get(&h)?, history.get(&h)?);
-            let (v, d_cdh, d_hdh) = temperature_anomaly(profile, history, h, *temp)?;
-            Some(Sample {
-                error: a - v,
-                d_cdh,
-                d_hdh,
-            })
-        })
-        .collect();
-    Correction::fit(&samples, 100.0)
 }
 
 struct LoadEval {
@@ -502,7 +453,7 @@ fn evaluate_days(
                     .filter(|(end, _)| *end <= cutoff && *end > since)
                     .map(|(_, s)| *s)
                     .collect();
-                Correction::fit(&train, 100.0)
+                Correction::fit(&train, RIDGE)
             })
             .collect();
         let mut day_f = vec![0.0; methods.len()];
@@ -572,7 +523,7 @@ fn evaluate_days(
         scores,
         hours: n_actual,
         mean_load: sum_actual / n_actual as f64,
-        correction: Correction::fit(&past[plain].iter().map(|(_, s)| *s).collect::<Vec<_>>(), 100.0),
+        correction: Correction::fit(&past[plain].iter().map(|(_, s)| *s).collect::<Vec<_>>(), RIDGE),
     })
 }
 
@@ -909,43 +860,6 @@ mod tests {
         let abs = |e: &LoadEval| score(e, "profile, mean").err.abs;
         assert!((abs(&even) + abs(&odd) - abs(&every)).abs() < 1e-6);
         assert_eq!(score(&even, "profile, mean").days, 14);
-    }
-
-    #[test]
-    fn a_temperature_fit_on_recent_days_learns_the_same_slope() {
-        // The cooling house of the test below: 50 W per °C above 18.
-        let temp = |t: i64| {
-            let day = t / 86_400;
-            let hour = ((t / 3600) % 24) as f64;
-            16.0 + ((day * 7) % 11) as f64 + 4.0 * (std::f64::consts::PI * (hour - 6.0) / 12.0).sin().max(0.0)
-        };
-        let all = series(100, |t| 400.0 + 50.0 * (temp(t) - 18.0).max(0.0));
-        let actual: HashMap<i64, f64> = all.iter().copied().collect();
-        let temps: HashMap<i64, f64> = all.iter().map(|&(t, _)| (t, temp(t))).collect();
-        let until = all.last().unwrap().0 + 3600;
-        let profile = ProfileForecaster::new(&all, TZ, Country::None, ProfileOptions::default());
-        let fit = temperature_fit(&profile, &actual, &temps, until, TEMPERATURE_FIT_DAYS);
-        assert!((fit.beta_cool - 50.0).abs() < 10.0, "{fit:?}");
-        assert_eq!(fit.beta_heat, 0.0, "it never gets cold enough to heat");
-        // The corrected forecast for a hot hour is closer than the profile's.
-        let hot = (until - 30 * 3600..until)
-            .step_by(3600)
-            .max_by(|a, b| temp(*a).total_cmp(&temp(*b)))
-            .unwrap();
-        let (v, d_cdh, d_hdh) = temperature_anomaly(&profile, &temps, hot, temp(hot)).unwrap();
-        let corrected = v + fit.apply(d_cdh, d_hdh);
-        assert!((corrected - actual[&hot]).abs() < 0.5 * (v - actual[&hot]).abs());
-        // Without temperatures there is nothing to fit or correct.
-        assert_eq!(
-            temperature_fit(&profile, &actual, &HashMap::new(), until, TEMPERATURE_FIT_DAYS),
-            Correction::NONE
-        );
-        assert_eq!(temperature_anomaly(&profile, &HashMap::new(), hot, 25.0), None);
-        // And no days to learn from: no correction.
-        assert_eq!(
-            temperature_fit(&profile, &actual, &temps, until, 0),
-            Correction::NONE
-        );
     }
 
     #[test]

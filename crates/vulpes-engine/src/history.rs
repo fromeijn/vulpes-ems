@@ -96,6 +96,10 @@ pub struct RecordRequest {
     /// (the drivers' history), kept so a restart only fetches what's missing.
     #[serde(default)]
     pub price_drivers_past: Vec<DriverRow>,
+    /// Hourly air temperature at the house (°C): the history behind the load
+    /// forecast's temperature correction, kept for the same reason.
+    #[serde(default)]
+    pub temperature_history: Vec<(i64, f64)>,
     /// Start of the local day the response's `today` covers (Unix seconds).
     #[serde(default)]
     pub day_start: Option<i64>,
@@ -211,6 +215,7 @@ fn prune(store: &mut Store, now: i64) -> Result<()> {
         keys::WHOLESALE_NL,
         keys::PRICE_DRIVER_WIND,
         keys::PRICE_DRIVER_SOLAR,
+        keys::TEMPERATURE,
     ] {
         store.prune_samples(key, before)?;
     }
@@ -287,8 +292,8 @@ pub fn record(store: &mut Store, req: &RecordRequest) -> Result<RecordResponse> 
         3600,
         &recent(&req.load),
     )?;
-    // Wholesale prices and the price drivers: all of them, so a restart only
-    // fetches what's missing. Only new or changed hours are written.
+    // Wholesale prices, the price drivers and the temperature: all of them, so a restart
+    // only fetches what's missing. Only new or changed hours are written.
     let hourly = |f: fn(&DriverRow) -> Option<f64>| -> Vec<(i64, f64)> {
         req.price_drivers_past
             .iter()
@@ -299,6 +304,7 @@ pub fn record(store: &mut Store, req: &RecordRequest) -> Result<RecordResponse> 
         (keys::WHOLESALE_NL, "EUR/kWh", req.wholesale.clone()),
         (keys::PRICE_DRIVER_WIND, "", hourly(|r| r.1)),
         (keys::PRICE_DRIVER_SOLAR, "", hourly(|r| r.2)),
+        (keys::TEMPERATURE, "°C", req.temperature_history.clone()),
     ] {
         changed_series(store, key, unit, 3600, &rows)?;
     }
@@ -356,6 +362,7 @@ pub fn export(store: &Store, req: &ExportRequest) -> Result<ExportResponse> {
         (keys::BATTERY_DISCHARGE, 3600),
         (keys::LOAD_HOUSE, 3600),
         (keys::WHOLESALE_NL, 3600),
+        (keys::TEMPERATURE, 3600),
     ] {
         samples.insert(key.to_string(), store.samples(key, step, req.from, req.to)?);
     }
@@ -391,34 +398,39 @@ pub fn open(path: &str) -> Result<Store> {
     Ok(Store::open(path)?)
 }
 
-/// The price history kept in the file: wholesale prices and the drivers'
-/// history from `from` on, in time order.
+/// The fetched history kept in the file, in time order: wholesale prices and the
+/// drivers' history from one moment on, the temperature at the house from another
+/// (each has its own window).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct PriceCache {
+pub struct Cache {
     pub wholesale: Vec<(i64, f64)>,
     pub price_drivers_past: Vec<DriverRow>,
+    #[serde(default)]
+    pub temperature_history: Vec<(i64, f64)>,
 }
 
-/// Read the price history back from `from` on. An hour with only one of the
+/// Read the fetched history back: the prices and their drivers from `prices_from`
+/// on, the temperature from `temperature_from` on. An hour with only one of the
 /// driver indices keeps the other as `None`.
-pub fn price_cache(store: &Store, from: i64) -> Result<PriceCache> {
+pub fn cache(store: &Store, prices_from: i64, temperature_from: i64) -> Result<Cache> {
     let mut drivers: BTreeMap<i64, (Option<f64>, Option<f64>)> = BTreeMap::new();
-    for (t, v) in store.samples(keys::PRICE_DRIVER_WIND, 3600, from, i64::MAX)? {
+    for (t, v) in store.samples(keys::PRICE_DRIVER_WIND, 3600, prices_from, i64::MAX)? {
         drivers.entry(t).or_default().0 = Some(v);
     }
-    for (t, v) in store.samples(keys::PRICE_DRIVER_SOLAR, 3600, from, i64::MAX)? {
+    for (t, v) in store.samples(keys::PRICE_DRIVER_SOLAR, 3600, prices_from, i64::MAX)? {
         drivers.entry(t).or_default().1 = Some(v);
     }
-    Ok(PriceCache {
-        wholesale: store.samples(keys::WHOLESALE_NL, 3600, from, i64::MAX)?,
+    Ok(Cache {
+        wholesale: store.samples(keys::WHOLESALE_NL, 3600, prices_from, i64::MAX)?,
         price_drivers_past: drivers.into_iter().map(|(t, (w, s))| (t, w, s)).collect(),
+        temperature_history: store.samples(keys::TEMPERATURE, 3600, temperature_from, i64::MAX)?,
     })
 }
 
-/// [`price_cache`] of the history file at `path` (created with its folder
-/// when missing, so a new file gives an empty cache).
-pub fn price_cache_file(path: &str, from: i64) -> Result<PriceCache> {
-    price_cache(&open(path)?, from)
+/// [`cache`] of the history file at `path` (created with its folder when missing,
+/// so a new file gives an empty cache).
+pub fn cache_file(path: &str, prices_from: i64, temperature_from: i64) -> Result<Cache> {
+    cache(&open(path)?, prices_from, temperature_from)
 }
 
 /// Record a tick in the history file at `path` (created with its folder).
@@ -480,6 +492,7 @@ mod tests {
             load: vec![(T0 - H, 450.0)],
             wholesale: vec![(T0 - H, 0.1), (T0 + 10 * H, 0.12), (T0 - 100 * H, 0.3)],
             price_drivers_past: vec![(T0 - 100 * H, Some(0.5), Some(0.2)), (T0 - H, Some(0.7), None)],
+            temperature_history: vec![(T0 - 50 * H, 4.5), (T0 - H, -1.25)],
             day_start: Some(T0 - 12 * H),
         }
     }
@@ -668,6 +681,7 @@ mod tests {
             load: vec![],
             wholesale: vec![],
             price_drivers_past: vec![],
+            temperature_history: vec![],
             day_start: None,
         };
         let resp = record(&mut s, &r).unwrap();
@@ -692,10 +706,13 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(s.plan_slots(T0, T0 + 1).unwrap().len(), 1);
+        let temperatures = |s: &Store| s.samples(keys::TEMPERATURE, H, 0, i64::MAX).unwrap().len();
+        assert_eq!(temperatures(&s), 2);
         let much_later = T0 + 401 * 86_400 + 20;
         record(&mut s, &request(much_later)).unwrap();
         assert!(s.plan_slots(T0, T0 + 1).unwrap().is_empty());
         assert!(s.samples(keys::SOC, SLOT_S, T0, T0 + 1).unwrap().is_empty());
+        assert_eq!(temperatures(&s), 0);
     }
 
     #[test]
@@ -727,6 +744,16 @@ mod tests {
         assert!(
             e.samples[keys::GRID_IMPORT].is_empty(),
             "measured energy is before the period"
+        );
+        // The temperature of the period comes along; the fixture's hours are before it.
+        assert!(e.samples[keys::TEMPERATURE].is_empty());
+        let earlier = ExportRequest {
+            from: T0 - 2 * H,
+            to: T0,
+        };
+        assert_eq!(
+            export(&s, &earlier).unwrap().samples[keys::TEMPERATURE],
+            [(T0 - H, -1.25)]
         );
     }
 
@@ -770,15 +797,11 @@ mod tests {
     }
 
     #[test]
-    fn the_price_cache_reads_back_what_was_recorded() {
+    fn the_cache_reads_back_what_was_recorded() {
         let mut s = Store::open_in_memory().unwrap();
-        assert_eq!(
-            price_cache(&s, 0).unwrap(),
-            PriceCache::default(),
-            "a new file is empty"
-        );
+        assert_eq!(cache(&s, 0, 0).unwrap(), Cache::default(), "a new file is empty");
         record(&mut s, &request(T0)).unwrap();
-        let all = price_cache(&s, 0).unwrap();
+        let all = cache(&s, 0, 0).unwrap();
         assert_eq!(
             all.wholesale,
             [(T0 - 100 * H, 0.3), (T0 - H, 0.1), (T0 + 10 * H, 0.12)]
@@ -787,26 +810,51 @@ mod tests {
             all.price_drivers_past,
             [(T0 - 100 * H, Some(0.5), Some(0.2)), (T0 - H, Some(0.7), None)]
         );
+        assert_eq!(all.temperature_history, [(T0 - 50 * H, 4.5), (T0 - H, -1.25)]);
         // Only an hour with solar alone keeps wind as None.
         s.ensure_series(keys::PRICE_DRIVER_SOLAR, "", SeriesKind::Mean)
             .unwrap();
         s.put_samples(keys::PRICE_DRIVER_SOLAR, H, &[(T0, 0.4)]).unwrap();
-        let recent = price_cache(&s, T0 - H).unwrap();
+        // The prices and the temperature each from their own moment on.
+        let recent = cache(&s, T0 - H, T0 - 50 * H).unwrap();
         assert_eq!(recent.wholesale, [(T0 - H, 0.1), (T0 + 10 * H, 0.12)]);
         assert_eq!(
             recent.price_drivers_past,
             [(T0 - H, Some(0.7), None), (T0, None, Some(0.4))]
         );
-        let back: PriceCache = serde_json::from_str(&serde_json::to_string(&recent).unwrap()).unwrap();
+        assert_eq!(recent.temperature_history, all.temperature_history);
+        assert_eq!(
+            cache(&s, 0, T0 - H).unwrap().temperature_history,
+            [(T0 - H, -1.25)]
+        );
+        let back: Cache = serde_json::from_str(&serde_json::to_string(&recent).unwrap()).unwrap();
         assert_eq!(back, recent);
+        // A cache written before the temperature was kept still parses.
+        let old: Cache = serde_json::from_str(r#"{"wholesale": [], "price_drivers_past": []}"#).unwrap();
+        assert_eq!(old, Cache::default());
+    }
+
+    #[test]
+    fn a_corrected_temperature_replaces_the_stored_one() {
+        let mut s = Store::open_in_memory().unwrap();
+        record(&mut s, &request(T0)).unwrap();
+        let mut later = request(T0 + 900);
+        // A value that is not a number is not kept.
+        later.temperature_history = vec![(T0 - H, -0.5), (T0, 1.0), (T0 + H, f64::NAN)];
+        record(&mut s, &later).unwrap();
+        assert_eq!(
+            cache(&s, 0, 0).unwrap().temperature_history,
+            [(T0 - 50 * H, 4.5), (T0 - H, -0.5), (T0, 1.0)]
+        );
     }
 
     #[test]
     fn requests_without_price_drivers_still_parse() {
         let mut v = serde_json::to_value(request(T0)).unwrap();
         v.as_object_mut().unwrap().remove("price_drivers_past");
+        v.as_object_mut().unwrap().remove("temperature_history");
         let r: RecordRequest = serde_json::from_value(v).unwrap();
-        assert!(r.price_drivers_past.is_empty());
+        assert!(r.price_drivers_past.is_empty() && r.temperature_history.is_empty());
         let v = serde_json::to_value(request(T0)).unwrap();
         assert_eq!(v["price_drivers_past"][1], serde_json::json!([T0 - H, 0.7, null]));
         let back: RecordRequest = serde_json::from_value(v).unwrap();
@@ -830,9 +878,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(back.plan_slots.len(), 1);
-        assert_eq!(price_cache_file(path, 0).unwrap().wholesale.len(), 3);
+        assert_eq!(cache_file(path, 0, 0).unwrap().wholesale.len(), 3);
         assert!(record_file("", &request(T0)).is_err());
-        assert!(price_cache_file("", 0).is_err());
+        assert!(cache_file("", 0, 0).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

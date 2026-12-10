@@ -7,4 +7,4 @@ pub mod reconstruct;
 pub mod temperature;
 
 pub use calendar::{Country, DayType, day_type};
-pub use profile::{ProfileForecaster, ProfileOptions};
+pub use profile::{HISTORY_DAYS, ProfileForecaster, ProfileOptions};

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 use vulpes_core::{BatteryParams, GridLimits, ModeDef, Store};
-use vulpes_load::temperature::Correction;
+use vulpes_load::temperature::{self, Correction};
 use vulpes_load::{Country, ProfileForecaster, ProfileOptions};
 use vulpes_opt::{Problem, SlotInput, optimize, step, terminal_value};
 use vulpes_price::LinearTariff;
@@ -527,14 +527,14 @@ fn simulate(
                 true => candidate.apply(crate::load::level(&profile, load, cut, candidate.days)),
                 false => 1.0,
             };
+            // Fitted as the planner does: on the load history a host passes, so the profile
+            // of an hour weeks back has fewer days behind it than the whole record would give.
             let correction = temperature.map_or(Correction::NONE, |t| {
-                crate::load::temperature_fit(
-                    &profile,
-                    load,
-                    &t.history,
-                    cut,
-                    crate::load::TEMPERATURE_FIT_DAYS,
-                )
+                let since = cut - vulpes_load::HISTORY_DAYS * 86_400;
+                let recent: Vec<(i64, f64)> = before.iter().copied().filter(|&(x, _)| x >= since).collect();
+                let recent_profile =
+                    ProfileForecaster::new(&recent, tz, Country::Netherlands, ProfileOptions::default());
+                temperature::fit_recent(&recent_profile, load, &t.history, cut, temperature::FIT_DAYS)
             });
             load_cache = Some((today, profile, level, correction));
         }
@@ -583,8 +583,7 @@ fn simulate(
                     .forecast
                     .get(lead_days(t, h) - 1)
                     .and_then(|f| f.get(&h))
-                    .and_then(|&temp| crate::load::temperature_anomaly(load_fc, &temps.history, h, temp))
-                    .map(|(v, d_cdh, d_hdh)| (v + correction.apply(d_cdh, d_hdh)).max(0.0));
+                    .and_then(|&temp| temperature::corrected(load_fc, &temps.history, *correction, h, temp));
                 fc_temp.push(SlotInput {
                     load_w: corrected.unwrap_or(l),
                     ..slot

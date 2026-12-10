@@ -17,8 +17,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use vulpes_price::tariff::TariffSample;
 
-/// Hours of load history the load forecast learns from.
-pub const LOAD_HISTORY_DAYS: i64 = 60;
+/// Days of load history the load forecast learns from (`vulpes_load::HISTORY_DAYS`, which
+/// the replay uses too).
+pub const LOAD_HISTORY_DAYS: i64 = vulpes_load::HISTORY_DAYS;
 /// Days of wholesale price history for forecasting unpublished prices
 /// (`vulpes_price::wholesale::HISTORY_DAYS`, which the replay uses too).
 pub const WHOLESALE_HISTORY_DAYS: i64 = vulpes_price::wholesale::HISTORY_DAYS;
@@ -49,6 +50,16 @@ pub const WEATHER_REFRESH_S: f64 = 3600.0;
 /// then it no longer reaches the end of the horizon, and its nearest hours
 /// have long been replaced by better ones.
 pub const WEATHER_MAX_AGE_S: f64 = 24.0 * 3600.0;
+/// Days of temperature history kept for the load forecast's temperature correction: the
+/// load history and a day more, so every hour of load has its temperature, also where a
+/// reference day lies an hour earlier across a change of the clock.
+pub const TEMPERATURE_HISTORY_DAYS: i64 = LOAD_HISTORY_DAYS + 1;
+/// The temperature history is fetched again after this long. It need not be newer:
+/// the plan's weather forecast has the hours since yesterday.
+pub const TEMPERATURE_REFRESH_S: f64 = 24.0 * 3600.0;
+/// A fetch of the temperature history that failed is tried again after this long,
+/// not with every plan.
+pub const TEMPERATURE_RETRY_S: f64 = 3600.0;
 /// After a plan update on request (the `update_plan` action), further requests wait
 /// this long and then run once: a price sensor often updates several times in a row.
 pub const UPDATE_COOLDOWN_S: f64 = 30.0;
@@ -73,6 +84,8 @@ pub fn stats_start(now: f64) -> i64 {
 /// `vulpes_ems.price_drivers`, each null when not fetched). `weather` is the
 /// forecast from `vulpes_ems.weather_forecast`, which the integration caches
 /// (see [`weather_fetch`]); without it the engine fetches the forecast itself.
+/// `temperature_history` is the hourly temperature at the house (see
+/// [`temperature_fetch`]); without it the load forecast is the plain profile.
 ///
 /// Returns the engine's plan with each slot's mode split into the Vulpes
 /// mode and its `pv_off` / `no_export` flags, the same for `summary.mode_now`,
@@ -105,6 +118,10 @@ pub fn plan_ha(req: &Value) -> Result<Value> {
     if let Some(w) = req.get("weather").filter(|w| !w.is_null()) {
         request["weather"] = w.clone();
     }
+    let temperature = ts_pairs(req, "temperature_history");
+    if !temperature.is_empty() {
+        request["temperature_history"] = json!(temperature);
+    }
     let drivers = price_drivers(req);
     let driver_hours = drivers
         .as_ref()
@@ -122,6 +139,7 @@ pub fn plan_ha(req: &Value) -> Result<Value> {
         "published_price_slots": plan["price_forecast"]["published_slots"].as_u64().unwrap_or(0),
         "wholesale_hours": wholesale.len(),
         "price_driver_hours": driver_hours,
+        "temperature_hours": temperature.len(),
         "tariff_fit": tariff,
     });
     plan["planned_at"] = json!(now as i64);
@@ -545,6 +563,73 @@ pub fn weather_fetch(req: &Value) -> Result<Value> {
         "cache_usable": age.is_some_and(|a| a <= WEATHER_MAX_AGE_S),
         "request": request,
     }))
+}
+
+/// The temperature history window at `now`: the first UTC date to hold, today's
+/// date, and the start of the first date in Unix seconds.
+pub(crate) fn temperature_window(now: f64) -> Result<(NaiveDate, NaiveDate, i64)> {
+    let t: DateTime<Utc> = DateTime::from_timestamp(now as i64, 0)
+        .ok_or_else(|| Error::Message("'now' is out of range".into()))?;
+    let start = (t - Duration::days(TEMPERATURE_HISTORY_DAYS)).date_naive();
+    Ok((
+        start,
+        t.date_naive(),
+        start.and_time(NaiveTime::MIN).and_utc().timestamp(),
+    ))
+}
+
+/// Whether to fetch the temperature history at the house now, and for which UTC
+/// dates: once every [`TEMPERATURE_REFRESH_S`], and after a fetch that failed not
+/// before [`TEMPERATURE_RETRY_S`] has passed. `req` holds `now`, `lat` and `lon`,
+/// `fetched_at` and `tried_at` (Unix seconds of the last successful fetch and of the
+/// last attempt, or null), `cached_from` and `cached_until` (the first and last hour
+/// of the cached history, or null) and `cached_for` (the `location` of the fetch the
+/// cache came from, or null when it came from the history file).
+///
+/// A cache that reaches back to the start of the window only needs the dates from its
+/// last hour on; a cache for another location is fetched anew over the whole window,
+/// at once. The result's `request` goes to `vulpes_ems.temperature_history` as is;
+/// what it fetches goes to [`temperature_merge`] with the cache.
+pub fn temperature_fetch(req: &Value) -> Result<Value> {
+    let now = req_num(req, "now")?;
+    // Rounded to ~1 km in the core before any external request.
+    let location = json!({"lat": req_num(req, "lat")?, "lon": req_num(req, "lon")?});
+    let moved = req
+        .get("cached_for")
+        .is_some_and(|l| !l.is_null() && *l != location);
+    let since = |key: &str| req.get(key).and_then(as_f64).map(|at| now - at);
+    let due = moved || since("fetched_at").is_none_or(|age| age >= TEMPERATURE_REFRESH_S);
+    if !due || since("tried_at").is_some_and(|age| age < TEMPERATURE_RETRY_S) {
+        return Ok(json!({"fetch": false}));
+    }
+    let (window, today, window_ts) = temperature_window(now)?;
+    let start = match moved {
+        true => window,
+        false => fetch_start(req, ("cached_from", "cached_until"), (window, window_ts), today),
+    };
+    Ok(json!({
+        "fetch": true,
+        "request": {"location": location, "start": start.to_string(), "end": today.to_string()},
+    }))
+}
+
+/// The cached temperature history (`cached`) with the fetched one (`fetched`) merged
+/// in, both `[hour, °C]` pairs: a fetched hour replaces a cached one. Hours before the
+/// window at `now` are dropped, and so are hours that have not ended yet: the weather
+/// service gives the whole of today, and the rest of it is a forecast, which the plan
+/// has a newer one of. In time order.
+pub fn temperature_merge(req: &Value) -> Result<Value> {
+    let now = req_num(req, "now")?;
+    let (_, _, window_ts) = temperature_window(now)?;
+    let mut hours: BTreeMap<i64, f64> = ts_pairs(req, "cached").into_iter().collect();
+    hours.extend(ts_pairs(req, "fetched"));
+    Ok(Value::Array(
+        hours
+            .range(window_ts..)
+            .filter(|&(&t, v)| (t + 3600) as f64 <= now && v.is_finite())
+            .map(|(t, v)| json!([t, v]))
+            .collect(),
+    ))
 }
 
 /// Whether to fetch weather at the price reference points now, and what:
@@ -1233,6 +1318,170 @@ mod tests {
         // Missing inputs are errors, not a silent fetch somewhere else.
         assert!(weather_fetch(&json!({"now": now, "lat": 52.1})).is_err());
         assert!(weather_fetch(&json!({"lat": 52.1, "lon": 5.2})).is_err());
+    }
+
+    /// 2026-11-08 12:00 UTC.
+    const NOON: f64 = 1_794_139_200.0;
+
+    fn temperature_request(extra: Value) -> Value {
+        let mut r = json!({"now": NOON, "lat": 52.1234, "lon": 5.5678});
+        r.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        r
+    }
+
+    #[test]
+    fn temperature_history_is_fetched_over_the_load_window_at_first() {
+        // No cache: the 61 days up to today, in one request.
+        let first = temperature_fetch(&temperature_request(json!({}))).unwrap();
+        assert_eq!(
+            first,
+            json!({"fetch": true, "request": {
+                "location": {"lat": 52.1234, "lon": 5.5678}, "start": "2026-09-08", "end": "2026-11-08"}})
+        );
+        // The request is what the engine's fetch takes.
+        let parsed: vulpes_engine::TemperatureRequest =
+            serde_json::from_value(first["request"].clone()).unwrap();
+        assert_eq!(parsed.start.to_string(), "2026-09-08");
+        let (start, today, window_ts) = temperature_window(NOON).unwrap();
+        assert_eq!(
+            (start.to_string(), today.to_string()),
+            ("2026-09-08".into(), "2026-11-08".into())
+        );
+        assert_eq!(window_ts, 1_788_825_600); // 2026-09-08 00:00 UTC
+        // The window reaches back before the first hour of load, a day to spare.
+        assert!(window_ts + 86_400 <= stats_start(NOON) && stats_start(NOON) < window_ts + 2 * 86_400);
+        assert!(temperature_fetch(&json!({"now": NOON})).is_err(), "no location");
+        assert!(
+            temperature_fetch(&json!({"lat": 52.0, "lon": 5.0})).is_err(),
+            "no now"
+        );
+    }
+
+    #[test]
+    fn temperature_history_is_fetched_once_a_day_from_the_end_of_the_cache() {
+        let (_, _, window_ts) = temperature_window(NOON).unwrap();
+        let cached = json!({"cached_from": window_ts - 86_400, "cached_until": NOON - 26.0 * 3600.0});
+        let with = |extra: Value| {
+            let mut r = temperature_request(cached.clone());
+            r.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            temperature_fetch(&r).unwrap()
+        };
+        // From the history file after a restart: only the days since its last hour.
+        let dates = |v: &Value| (v["request"]["start"].clone(), v["request"]["end"].clone());
+        assert_eq!(
+            dates(&with(json!({}))),
+            (json!("2026-11-07"), json!("2026-11-08"))
+        );
+        // Fetched less than a day ago: nothing to do. A day ago: again.
+        assert_eq!(
+            with(json!({"fetched_at": NOON - 3600.0})),
+            json!({"fetch": false})
+        );
+        let again = with(json!({"fetched_at": NOON - TEMPERATURE_REFRESH_S}));
+        assert_eq!(dates(&again), (json!("2026-11-07"), json!("2026-11-08")));
+        // A cache that starts after the window (a new install part-way, or a gap at the
+        // start) is fetched over the whole window.
+        let short =
+            temperature_request(json!({"cached_from": window_ts + 3600, "cached_until": NOON - 3600.0}));
+        assert_eq!(
+            temperature_fetch(&short).unwrap()["request"]["start"],
+            json!("2026-09-08")
+        );
+        // A cache that ends before the window starts is no use either.
+        let old = temperature_request(json!({"cached_from": 0, "cached_until": window_ts - 30 * 86_400}));
+        assert_eq!(
+            temperature_fetch(&old).unwrap()["request"]["start"],
+            json!("2026-09-08")
+        );
+    }
+
+    #[test]
+    fn a_failed_temperature_fetch_is_retried_after_an_hour() {
+        let tried =
+            |ago: f64| temperature_fetch(&temperature_request(json!({"tried_at": NOON - ago}))).unwrap();
+        assert_eq!(tried(900.0), json!({"fetch": false}));
+        assert_eq!(tried(TEMPERATURE_RETRY_S)["fetch"], json!(true));
+        // Also when the last success is more than a day old.
+        let stale =
+            temperature_request(json!({"fetched_at": NOON - 3.0 * 86_400.0, "tried_at": NOON - 900.0}));
+        assert_eq!(temperature_fetch(&stale).unwrap(), json!({"fetch": false}));
+    }
+
+    #[test]
+    fn another_location_fetches_the_whole_temperature_history_anew() {
+        let (_, _, window_ts) = temperature_window(NOON).unwrap();
+        let cache = |cached_for: Value| {
+            temperature_request(json!({
+                "fetched_at": NOON - 3600.0, "cached_from": window_ts, "cached_until": NOON - 3600.0,
+                "cached_for": cached_for,
+            }))
+        };
+        let here = json!({"lat": 52.1234, "lon": 5.5678});
+        assert_eq!(temperature_fetch(&cache(here)).unwrap(), json!({"fetch": false}));
+        // From the history file the location is not known: the cache is kept.
+        assert_eq!(
+            temperature_fetch(&cache(Value::Null)).unwrap(),
+            json!({"fetch": false})
+        );
+        let moved = temperature_fetch(&cache(json!({"lat": 51.0, "lon": 4.0}))).unwrap();
+        assert_eq!(moved["fetch"], json!(true));
+        assert_eq!(moved["request"]["start"], json!("2026-09-08"));
+        assert_eq!(
+            moved["request"]["location"],
+            json!({"lat": 52.1234, "lon": 5.5678})
+        );
+    }
+
+    #[test]
+    fn temperature_merge_replaces_trims_and_keeps_only_hours_that_ended() {
+        let (_, _, window_ts) = temperature_window(NOON).unwrap();
+        let now = NOON + 1800.0; // 12:30
+        let noon = NOON as i64;
+        let merged = temperature_merge(&json!({
+            "now": now,
+            "cached": [[window_ts - 3600, 9.0], [window_ts, 8.0], [noon - 7200, 5.0], [noon - 3600, 5.5]],
+            // The fetch corrects 11:00 and brings the rest of today, which is a forecast.
+            "fetched": [[noon - 3600, 6.0], [noon, 6.5], [noon + 3600, 7.0], ["bad"], [noon - 10_800, null]],
+        }))
+        .unwrap();
+        assert_eq!(
+            merged,
+            json!([[window_ts, 8.0], [noon - 7200, 5.0], [noon - 3600, 6.0]])
+        );
+        // An hour counts from the moment it has ended.
+        let at_one = temperature_merge(&json!({"now": NOON + 3600.0, "fetched": [[noon, 6.5]]})).unwrap();
+        assert_eq!(at_one, json!([[noon, 6.5]]));
+        assert_eq!(temperature_merge(&json!({"now": now})).unwrap(), json!([]));
+        assert!(temperature_merge(&json!({"cached": []})).is_err());
+        // The result goes back in as the cache, and to the plan, unchanged.
+        let again = temperature_merge(&json!({"now": now, "cached": merged.clone()})).unwrap();
+        assert_eq!(again, merged);
+    }
+
+    #[test]
+    fn plan_passes_the_temperature_history_on() {
+        let mut r = request();
+        let plain = plan_ha(&r).unwrap();
+        assert_eq!(plain["inputs"]["temperature_hours"], json!(0));
+        assert!(plain["load_temperature"].is_null());
+        let hour = T0 as i64 - (T0 as i64).rem_euclid(3600);
+        let rows: Vec<Value> = (1..=48).map(|k| json!([hour - k * 3600, 10.0])).collect();
+        r["temperature_history"] = json!(rows);
+        let plan = plan_ha(&r).unwrap();
+        assert_eq!(plan["inputs"]["temperature_hours"], json!(48));
+        assert_eq!(
+            plan["load_temperature"],
+            json!({"heating_w_per_degree": 0.0, "cooling_w_per_degree": 0.0, "slots": 0})
+        );
+        // Rows that are no pairs of numbers are left out, and nothing at all is no history.
+        r["temperature_history"] = json!([["x", 1.0], [hour, "warm"], null]);
+        assert_eq!(plan_ha(&r).unwrap()["inputs"]["temperature_hours"], json!(0));
+        r["temperature_history"] = Value::Null;
+        assert!(plan_ha(&r).unwrap()["load_temperature"].is_null());
     }
 
     #[test]

@@ -7,6 +7,10 @@ use chrono::{DateTime, Duration, NaiveDate, TimeZone, Timelike};
 use chrono_tz::Tz;
 use std::collections::HashMap;
 
+/// Days of load history a planner passes: the profile's lookback with a few days to spare.
+/// The integration reads this much and the replay fits the temperature correction on it.
+pub const HISTORY_DAYS: i64 = 60;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileOptions {
     /// How far back to look for similar days.

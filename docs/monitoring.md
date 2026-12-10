@@ -15,8 +15,9 @@ Every 15 minutes, after control has run, Vulpes records:
 | The battery's state of charge | `soc`, 15 minutes | 400 days |
 | Hourly energy from and to the grid, from PV, into and out of the battery; the house load; PV power; wholesale prices | `grid.import`, `grid.export`, `pv.total`, `battery.charge`, `battery.discharge`, `load.house`, `pv.total.power`, `price.wholesale.nl` | 400 days |
 | The wind and solar indices at the price reference points, as forecast a day ahead (see `docs/price.md`) | `price.driver.wind`, `price.driver.solar` | 400 days |
+| The hourly air temperature at the house from the weather models, for the load forecast's temperature correction (see `docs/load.md`) | `weather.temperature` | 400 days |
 
-The wholesale prices and the reference-point indices also serve as the price cache: at startup Vulpes reads them back, so it only fetches the days after them. They are written in full, but only hours that are new or changed.
+The wholesale prices, the reference-point indices and the temperature also serve as a cache: at startup Vulpes reads them back, so it only fetches the days after them. They are written in full, but only hours that are new or changed.
 
 A quarter hour can be recorded more than once: after a settings change, when Active is turned on, or when the `vulpes_ems.update_plan` action is called. Its slot record then shows the last plan's mode and prices; its state of charge stays the first reading, the one closest to the start of the quarter hour.
 
@@ -79,7 +80,7 @@ The Status sensor is the worst state of these checks (`not_enough_data` counts a
 | `weather` | the weather forecast, fetched every hour, not fetched for 3 hours: the plan runs on the older forecast. After 24 hours without one, planning fails | – |
 | `wholesale` (EnergyZero only) | not fetched for 24 hours | – |
 | `price_drivers` (EnergyZero only) | the wind and solar forecast at the price reference points not fetched for 24 hours: the cached forecast is used as far as it reaches, and unpublished prices beyond it fall back to the plain profile (see `docs/price.md`) | – |
-| `forecast_inputs` | the engine had to guess (weather ending early, missing load profile, missing price forecast; the price fallback is expected without a wholesale source) | – |
+| `forecast_inputs` | the engine had to guess (weather ending early, missing load profile, hours of load without a temperature to correct them with, missing price forecast; the price fallback is expected without a wholesale source) | – |
 | `control` (with a script) | – (ok with the detail "following the plan made … ago" while planning fails) | the script failed, or the safe mode was sent |
 | `history` | recording or the review failed | – |
 | `load_forecast`, `solar_forecast` | day-ahead RMSE over 7 days worse than persistence | – |

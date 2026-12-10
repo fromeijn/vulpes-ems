@@ -211,6 +211,8 @@ pub const OPS: &[(&str, Op)] = &[
     ("wholesale_fetch", request::wholesale_fetch),
     ("wholesale_merge", request::wholesale_merge),
     ("weather_fetch", request::weather_fetch),
+    ("temperature_fetch", request::temperature_fetch),
+    ("temperature_merge", request::temperature_merge),
     ("price_drivers_fetch", request::price_drivers_fetch),
     ("price_drivers_merge", request::price_drivers_merge),
     ("published_fetch", request::published_fetch),

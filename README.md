@@ -14,7 +14,7 @@ vulpes-ems does two things:
 | Area | Approach |
 |---|---|
 | Solar | Open-Meteo multi-model GHI/DNI/DHI → solar position (SPA) → Perez transposition per plane → temperature/inverter model. Arrays are entered roughly (direction, tilt, kWp) and calibrated from Home Assistant history, per string when the inverter reports per-MPPT power. Arrays on one inverter share its limit. The forecast is the mean over two weather models. |
-| Load | Weighted similar-day profile: the same hour on recent days of the same type (workday, Saturday, Sunday or holiday), with recent days counting more. |
+| Load | Weighted similar-day profile: the same hour on recent days of the same type (workday, Saturday, Sunday or holiday), with recent days counting more. Corrected for hours that will be colder or warmer than those days, by what the house's own load showed in the last four weeks. |
 | Price | Published day-ahead prices where available. Later hours use a similar-day profile of recent wholesale prices, converted with your tariff (`a × wholesale + b`). |
 | Optimizer | Dynamic programming over slot × SOC × mode. The objective is import cost − export revenue + battery wear − terminal SOC value. A probabilistic night-reserve constraint guards against running empty. |
 | Modes | Vulpes's own modes: charge from grid, hold (no discharge), self-consume, idle, discharge to grid, each optionally with solar switched off. You tick the ones your system supports and set their power. An existing mode entity (such as an `input_select`) can be mapped to them to compare the plan with what the house does. |

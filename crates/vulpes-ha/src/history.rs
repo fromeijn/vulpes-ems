@@ -108,6 +108,7 @@ pub fn record_request(req: &Value) -> Result<RecordRequest> {
         price_drivers_past: crate::request::driver_rows(req, "price_drivers_past")
             .map(|(t, (wind, solar))| (t, wind, solar))
             .collect(),
+        temperature_history: ts_pairs(req, "temperature_history"),
         day_start: vulpes_engine::time::day_start(now, tz),
     })
 }
@@ -164,15 +165,18 @@ pub fn export_ha(path: &str, req: &Value) -> Result<Value> {
     Ok(serde_json::to_value(e)?)
 }
 
-/// The price history kept in the file at `path` (created when missing), for
-/// the coordinator's cache at startup: `{"wholesale": [[hour, price]...],
-/// "price_drivers_past": [[hour, wind, solar]...]}` within the wholesale
-/// window at `now`, so a restart only fetches the hours after it. `req` holds
-/// `now`.
+/// The fetched history kept in the file at `path` (created when missing), for
+/// the coordinator's caches at startup: `{"wholesale": [[hour, price]...],
+/// "price_drivers_past": [[hour, wind, solar]...], "temperature_history":
+/// [[hour, °C]...]}`, the prices within the wholesale window at `now` and the
+/// temperature within its own, so a restart only fetches the hours after them.
+/// `req` holds `now`.
 pub fn cache_ha(path: &str, req: &Value) -> Result<Value> {
-    let (_, _, window_ts) = crate::request::wholesale_window(req_num(req, "now")?)?;
-    let cache =
-        engine::price_cache_file(path, window_ts).map_err(|e| Error::Message(format!("history: {e}")))?;
+    let now = req_num(req, "now")?;
+    let (_, _, prices_from) = crate::request::wholesale_window(now)?;
+    let (_, _, temperature_from) = crate::request::temperature_window(now)?;
+    let cache = engine::cache_file(path, prices_from, temperature_from)
+        .map_err(|e| Error::Message(format!("history: {e}")))?;
     Ok(serde_json::to_value(cache)?)
 }
 
@@ -287,7 +291,8 @@ mod tests {
             "last_command": {"mode": "hold", "fallback": false}, "last_error": null,
             "stats": {"sensor.i": rows(0.5), "sensor.e": rows(0.1), "sensor.s": rows(1.0)},
             "wholesale": [[T0 - 3600, 0.1]],
-            "price_drivers_past": [[T0 - 7200, 0.5, null], [T0 - 3600, 0.6, 0.2], ["bad"]]
+            "price_drivers_past": [[T0 - 7200, 0.5, null], [T0 - 3600, 0.6, 0.2], ["bad"]],
+            "temperature_history": [[T0 - 7200, 4.5], [T0 - 3600, 4.0], ["bad"]]
         })
     }
 
@@ -317,6 +322,7 @@ mod tests {
             r.price_drivers_past,
             [(T0 - 7200, Some(0.5), None), (T0 - 3600, Some(0.6), Some(0.2))]
         );
+        assert_eq!(r.temperature_history, [(T0 - 7200, 4.5), (T0 - 3600, 4.0)]);
         // Local midnight in Amsterdam (UTC+1 in November).
         assert_eq!(r.day_start, Some(T0 - 13 * 3600));
     }
@@ -432,15 +438,24 @@ mod tests {
         assert_eq!(second["energy_until"], json!(T0));
         let export = export_ha(path, &json!({"now": T0 + 1000})).unwrap();
         assert_eq!(export["plan_slots"].as_array().unwrap().len(), 2);
-        // The price history comes back for the cache, limited to the wholesale window.
+        // The fetched history comes back for the caches, each limited to its window.
         let cache = cache_ha(path, &json!({"now": T0 + 1000})).unwrap();
         assert_eq!(
             cache,
             json!({"wholesale": [[T0 - 3600, 0.1]],
-                   "price_drivers_past": [[T0 - 7200, 0.5, null], [T0 - 3600, 0.6, 0.2]]})
+                   "price_drivers_past": [[T0 - 7200, 0.5, null], [T0 - 3600, 0.6, 0.2]],
+                   "temperature_history": [[T0 - 7200, 4.5], [T0 - 3600, 4.0]]})
         );
+        // The temperature window is shorter than the wholesale window.
+        let days = crate::request::TEMPERATURE_HISTORY_DAYS + 1;
+        let after = cache_ha(path, &json!({"now": T0 + days * 86_400})).unwrap();
+        assert_eq!(after["temperature_history"], json!([]));
+        assert_eq!(after["wholesale"], json!([[T0 - 3600, 0.1]]));
         let later = cache_ha(path, &json!({"now": T0 + 100 * 86_400})).unwrap();
-        assert_eq!(later, json!({"wholesale": [], "price_drivers_past": []}));
+        assert_eq!(
+            later,
+            json!({"wholesale": [], "price_drivers_past": [], "temperature_history": []})
+        );
         assert!(cache_ha(path, &json!({})).is_err());
         assert!(
             cache_ha("", &json!({"now": T0}))

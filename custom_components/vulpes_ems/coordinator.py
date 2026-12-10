@@ -78,6 +78,13 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._weather: list[dict[str, float]] | None = None
         self._weather_fetched: float | None = None
         self._weather_for: dict[str, Any] | None = None
+        # Hourly temperature at the house over the load history, for the load forecast's
+        # temperature correction: fetched once a day, kept in the history file. The
+        # location is that of the last fetch in this run.
+        self._temperature: list[list[float]] = []
+        self._temperature_fetched: float | None = None
+        self._temperature_tried: float | None = None
+        self._temperature_for: dict[str, float] | None = None
         self._stats: dict[str, list] = {}
         # Agreement with the user's mode entity today, counted from the history file.
         self.agree = 0
@@ -141,7 +148,7 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._async_refresh_and_apply()
 
     async def async_load_cache(self) -> None:
-        """Fill the wholesale and price driver caches from the history file."""
+        """Fill the wholesale, price driver and temperature caches from the history file."""
         request = dumps({"now": dt_util.utcnow().timestamp()})
         async with self._history_lock:
             if self._closed:
@@ -149,15 +156,17 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 raw = await self.hass.async_add_executor_job(vulpes_ems.history_cache, self.history_path, request)
             except ValueError as err:
-                _LOGGER.warning("Could not read the price history from the history file: %s", err)
+                _LOGGER.warning("Could not read the price and temperature history from the history file: %s", err)
                 return
         cache = json.loads(raw)
         self._wholesale = cache["wholesale"]
         self._drivers["past"] = cache["price_drivers_past"] or None
+        self._temperature = cache["temperature_history"]
         _LOGGER.debug(
-            "Price history from the history file: %d wholesale hours, %d price driver hours",
+            "From the history file: %d wholesale hours, %d price driver hours, %d temperature hours",
             len(self._wholesale),
             len(cache["price_drivers_past"]),
+            len(self._temperature),
         )
 
     async def async_update_plan(self) -> None:
@@ -273,6 +282,7 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "stats": self._stats,
             "wholesale": self._wholesale,
             "price_drivers_past": self._drivers["past"] or [],
+            "temperature_history": self._temperature,
         }
         async with self._history_lock:
             if self._closed:
@@ -457,6 +467,42 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._drivers_fetched["ahead"] = now.timestamp()
         return self._drivers
 
+    async def _temperature_history(self, now: datetime) -> list[list[float]]:
+        """The temperature at the house over the load history: fetched once a day.
+
+        Only the days after the cached ones are fetched. A fetch that fails leaves the
+        cache in use; the plan's weather forecast covers the hours since yesterday.
+        """
+        cached = self._temperature
+        fetch = ha(
+            "temperature_fetch",
+            now=now.timestamp(),
+            lat=self.hass.config.latitude,
+            lon=self.hass.config.longitude,
+            fetched_at=self._temperature_fetched,
+            tried_at=self._temperature_tried,
+            cached_from=cached[0][0] if cached else None,
+            cached_until=cached[-1][0] if cached else None,
+            cached_for=self._temperature_for,
+        )
+        if not fetch["fetch"]:
+            return self._temperature
+
+        def fetch_and_merge() -> list[list[float]]:
+            fetched = json.loads(vulpes_ems.temperature_history(dumps(fetch["request"])))
+            return ha("temperature_merge", cached=cached, fetched=fetched, now=now.timestamp())
+
+        self._temperature_tried = now.timestamp()
+        _LOGGER.debug("Fetching the temperature history of %s to %s", fetch["request"]["start"], fetch["request"]["end"])
+        try:
+            self._temperature = await self.hass.async_add_executor_job(fetch_and_merge)
+        except ValueError as err:
+            _LOGGER.warning("Temperature history unavailable, keeping cached data: %s", err)
+        else:
+            self._temperature_fetched = now.timestamp()
+            self._temperature_for = fetch["request"]["location"]
+        return self._temperature
+
     async def _weather_forecast(self, now: datetime) -> list[dict[str, float]]:
         """The weather forecast for the plan: fetched about once an hour, cached in between.
 
@@ -508,6 +554,8 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         took["published prices"], t = time.monotonic() - t, time.monotonic()
         drivers = await self._price_drivers(cfg, now)
         took["price drivers"], t = time.monotonic() - t, time.monotonic()
+        temperature = await self._temperature_history(now)
+        took["temperature"], t = time.monotonic() - t, time.monotonic()
         try:
             weather = await self._weather_forecast(now)
         finally:
@@ -527,6 +575,7 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "published": published,
             "price_drivers": drivers,
             "weather": weather,
+            "temperature_history": temperature,
         }
         try:
             raw = await self.hass.async_add_executor_job(vulpes_ems.plan_ha, dumps(request))

@@ -95,6 +95,22 @@ pub struct WeatherRequest {
     pub weather_tail_model: Option<String>,
 }
 
+/// What [`crate::temperature_history`] fetches: the hourly air temperature at `location`
+/// over the UTC days `start` to `end` (both included), for
+/// [`PlanRequest::temperature_history`]. The models default to the plan's, so the
+/// history and the forecast it is compared with come from the same models.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemperatureRequest {
+    pub location: Location,
+    pub start: chrono::NaiveDate,
+    pub end: chrono::NaiveDate,
+    #[serde(default = "default_models")]
+    pub weather_models: Vec<String>,
+    #[serde(default = "default_tail_model")]
+    pub weather_tail_model: Option<String>,
+}
+
 /// Unknown keys are rejected here and in `location`, `export`, `known_prices`,
 /// `published_wholesale` and `weather`, so that a misspelled optional key, or a key from another
 /// version like the former `export.net_metering`, cannot silently change the
@@ -129,6 +145,12 @@ pub struct PlanRequest {
     /// Hourly house load history `(hour_start, W)`, excluding the battery.
     #[serde(default)]
     pub load_history: Vec<(i64, f64)>,
+    /// Hourly air temperature at the house `(hour_start, °C)` over the days of
+    /// `load_history`, as [`crate::temperature_history`] returns it. With it the load
+    /// forecast is corrected for hours that will be colder or warmer than the days the
+    /// profile is built from; without it the plain profile is used.
+    #[serde(default)]
+    pub temperature_history: Vec<(i64, f64)>,
     #[serde(default)]
     pub known_prices: Vec<KnownPrice>,
     /// Published wholesale prices for the slots `known_prices` doesn't cover:
@@ -202,6 +224,19 @@ pub struct PriceForecast {
     pub anchor_offset: Option<f64>,
 }
 
+/// The temperature correction of the load forecast: what an hour that is a degree
+/// colder or warmer than its reference days adds to the profile.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoadTemperature {
+    /// W per °C below the heating base (12 °C); 0 when the load showed no heating
+    /// lately, or there was too little to learn from.
+    pub heating_w_per_degree: f64,
+    /// W per °C above the cooling base (18 °C); 0 likewise.
+    pub cooling_w_per_degree: f64,
+    /// Slots whose load was corrected.
+    pub slots: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SlotPlan {
     pub start: i64,
@@ -246,6 +281,10 @@ pub struct PlanResponse {
     /// How unpublished prices were forecast; `null` from older engines.
     #[serde(default)]
     pub price_forecast: Option<PriceForecast>,
+    /// The temperature correction of the load forecast; `null` when the request had no
+    /// `temperature_history`.
+    #[serde(default)]
+    pub load_temperature: Option<LoadTemperature>,
     pub warnings: Vec<String>,
 }
 

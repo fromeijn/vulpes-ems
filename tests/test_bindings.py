@@ -4,6 +4,7 @@ Build it first with `maturin develop -m crates/vulpes-py/Cargo.toml`; the tests
 are skipped when the module is not installed. No network access is needed.
 """
 
+from datetime import date
 import json
 
 import pytest
@@ -195,6 +196,41 @@ def test_weather_forecast_checks_its_request_before_fetching():
     assert (moved["fetch"], moved["cache_usable"]) == (True, False)
 
 
+def test_temperature_history_checks_its_request_before_fetching():
+    # Invalid requests fail without the network.
+    location = {"lat": 52.0, "lon": 5.0}
+    with pytest.raises(ValueError, match="start 2026-11-03 is after end"):
+        vulpes_ems.temperature_history(json.dumps({"location": location, "start": "2026-11-03", "end": "2026-11-01"}))
+    with pytest.raises(ValueError, match="invalid request"):
+        vulpes_ems.temperature_history(json.dumps({"location": location}))
+    with pytest.raises(ValueError):
+        vulpes_ems.temperature_history("not json")
+    # Nothing cached: the load history's days and one more, up to today (NOW is 2026-06-09).
+    days = ha("constants")["load_history_days"] + 1
+    first = ha("temperature_fetch", now=NOW, lat=52.0, lon=5.0, fetched_at=None, tried_at=None,
+               cached_from=None, cached_until=None, cached_for=None)
+    assert first["fetch"] is True
+    assert first["request"]["location"] == location
+    start, end = (date.fromisoformat(first["request"][k]) for k in ("start", "end"))
+    assert (end.isoformat(), (end - start).days) == ("2026-06-09", days)
+    # What was fetched and merged is the cache: within the day nothing more is fetched.
+    hour = NOW - NOW % 3600
+    merged = ha("temperature_merge", now=NOW, cached=[[hour - 7200, 14.0]],
+                fetched=[[hour - 7200, 15.0], [hour - 3600, 16.0], [hour, 17.0]])
+    assert merged == [[hour - 7200, 15.0], [hour - 3600, 16.0]], "the running hour has not ended"
+    kept = json.loads(json.dumps(first["request"]["location"]))
+    cache = {"cached_from": merged[0][0] - days * 86400, "cached_until": merged[-1][0], "cached_for": kept}
+    same_day = ha("temperature_fetch", now=NOW + 900, lat=52.0, lon=5.0, fetched_at=NOW, tried_at=NOW, **cache)
+    assert same_day == {"fetch": False}
+    next_day = ha("temperature_fetch", now=NOW + 86400, lat=52.0, lon=5.0, fetched_at=NOW, tried_at=NOW, **cache)
+    assert next_day["request"] == {"location": location, "start": "2026-06-09", "end": "2026-06-10"}
+    # A failed attempt waits an hour; another location starts over at once.
+    failed = ha("temperature_fetch", now=NOW + 900, lat=52.0, lon=5.0, fetched_at=None, tried_at=NOW, **cache)
+    assert failed == {"fetch": False}
+    moved = ha("temperature_fetch", now=NOW + 7200, lat=48.0, lon=11.0, fetched_at=NOW, tried_at=NOW, **cache)
+    assert moved["request"]["start"] == start.isoformat()
+
+
 def test_price_drivers_without_a_request_fetches_nothing():
     # Nothing asked: no network, both parts null.
     assert json.loads(vulpes_ems.price_drivers("{}")) == {"past": None, "ahead": None}
@@ -329,6 +365,8 @@ def test_every_ha_op_answers():
         "wholesale_fetch": {"cfg": {"wholesale_source": "energyzero"}, "now": NOW, "fetched_at": None},
         "wholesale_merge": {"now": NOW, "cached": [[NOW - 3600, 0.1]], "fetched": [[NOW, 0.2]]},
         "weather_fetch": {"now": NOW, "lat": 52.0, "lon": 5.0, "fetched_at": None, "cached_for": None},
+        "temperature_fetch": {"now": NOW, "lat": 52.0, "lon": 5.0, "fetched_at": None, "tried_at": None},
+        "temperature_merge": {"now": NOW, "cached": [[NOW - 7200, 4.0]], "fetched": [[NOW - 3600, 5.0]]},
         "price_drivers_fetch": {
             "cfg": {"wholesale_source": "energyzero"},
             "now": NOW,
@@ -411,15 +449,19 @@ def test_plan_ha_offline():
         "wholesale": [],
         "price_drivers": {"past": None, "ahead": None},
         "weather": weather,
+        # A mild week: the load shows no heating or cooling to correct for.
+        "temperature_history": [[hour - h * 3600, 15.0] for h in range(1, 24 * 7)],
     }
     plan = json.loads(vulpes_ems.plan_ha(json.dumps(request)))
     assert plan["planned_at"] == NOW
+    assert plan["load_temperature"] == {"heating_w_per_degree": 0.0, "cooling_w_per_degree": 0.0, "slots": 0}
     assert plan["inputs"] == {
         "load_hours": 24 * 7 - 1,
         "known_price_slots": 24,
         "published_price_slots": 0,
         "wholesale_hours": 0,
         "price_driver_hours": 0,
+        "temperature_hours": 24 * 7 - 1,
         # No wholesale prices to compare the price sensor with.
         "tariff_fit": None,
     }
@@ -483,6 +525,7 @@ def test_record_and_export_history(tmp_path):
                   "sensor.pv_energy": [[hour - 3600, 1.0]]},
         "wholesale": [[hour - 3600, 0.1]],
         "price_drivers_past": [[hour - 7200, 0.5, None], [hour - 3600, 0.6, 0.2]],
+        "temperature_history": [[hour - 7200, 14.5], [hour - 3600, 15.0]],
     }
     out = json.loads(vulpes_ems.record_ha(db, json.dumps(request)))
     assert out["agreement_today"] == {"compared": 1, "agreed": 1, "pct": 100.0}
@@ -497,9 +540,10 @@ def test_record_and_export_history(tmp_path):
     assert cache == {
         "wholesale": [[hour - 3600, 0.1]],
         "price_drivers_past": [[hour - 7200, 0.5, None], [hour - 3600, 0.6, 0.2]],
+        "temperature_history": [[hour - 7200, 14.5], [hour - 3600, 15.0]],
     }
     empty = json.loads(vulpes_ems.history_cache(str(tmp_path / "new" / "vulpes.db"), json.dumps({"now": NOW})))
-    assert empty == {"wholesale": [], "price_drivers_past": []}
+    assert empty == {"wholesale": [], "price_drivers_past": [], "temperature_history": []}
     with pytest.raises(ValueError, match="history"):
         vulpes_ems.history_cache("", json.dumps({"now": NOW}))
     redacted = ha("redact_settings", cfg=request["cfg"])

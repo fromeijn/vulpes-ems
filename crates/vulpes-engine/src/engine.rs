@@ -1,14 +1,15 @@
 use crate::time::{day_start, local_date, local_midnight};
 use crate::{
-    Error, Location, PlanRequest, PlanResponse, PlanSummary, PriceForecast, PriceMethod, Result, SlotPlan,
-    WeatherRequest, WeatherSlot,
+    Error, LoadTemperature, Location, PlanRequest, PlanResponse, PlanSummary, PriceForecast, PriceMethod,
+    Result, SlotPlan, TemperatureRequest, WeatherRequest, WeatherSlot,
 };
 use chrono::{DateTime, Datelike};
 use chrono_tz::Tz;
 use std::collections::{HashMap, HashSet};
+use vulpes_load::temperature::{self, Correction};
 use vulpes_load::{Country, ProfileForecaster, ProfileOptions};
 use vulpes_opt::{Problem, SlotInput, optimize, terminal_value};
-use vulpes_price::wholesale::{Drivers, Method, WholesaleForecaster};
+use vulpes_price::wholesale::{Drivers, Method, WholesaleForecaster, hourly_means};
 use vulpes_solar::model::{Weather, system_ac_power, validate_planes};
 use vulpes_solar::sun_position;
 use vulpes_sources::open_meteo::WeatherSeries;
@@ -95,6 +96,113 @@ pub fn weather(req: &WeatherRequest) -> Result<Vec<WeatherSlot>> {
         req.horizon_h,
     )?;
     Ok(in_order(weather))
+}
+
+const TEMPERATURE_VAR: &str = "temperature_2m";
+
+/// Fetch the hourly air temperature of past days, to pass as
+/// [`PlanRequest::temperature_history`]: archived short-range forecasts of the plan's
+/// own weather models. A host fetches the days it has not got yet, once a day.
+pub fn temperature_history(req: &TemperatureRequest) -> Result<Vec<(i64, f64)>> {
+    if req.start > req.end {
+        return Err(Error::Request(format!(
+            "start {} is after end {}",
+            req.start, req.end
+        )));
+    }
+    let mut models: Vec<&str> = req.weather_models.iter().map(String::as_str).collect();
+    let tail = req.weather_tail_model.as_deref().filter(|t| !models.contains(t));
+    models.extend(tail);
+    let series = open_meteo::fetch(&open_meteo::Request {
+        location: SrcLocation {
+            lat: req.location.lat,
+            lon: req.location.lon,
+        },
+        models: &models,
+        vars: &[TEMPERATURE_VAR],
+        range: open_meteo::Range::Historical {
+            start: req.start,
+            end: req.end,
+        },
+    })
+    .map_err(|e| Error::Weather(e.to_string()))?;
+    Ok(hourly_temperature(series, tail))
+}
+
+/// Hourly mean temperature `(hour_start, °C)` in time order from the per-model
+/// 15-minute series: the mean of the regular models that have the quarter hour, the
+/// `tail` model where none of them does, as the forecast is combined ([`with_tail`]).
+/// An hour without all four quarters is left out.
+fn hourly_temperature(series: Vec<WeatherSeries>, tail: Option<&str>) -> Vec<(i64, f64)> {
+    let mean = |series: Vec<WeatherSeries>| -> HashMap<i64, f64> {
+        let mut acc: HashMap<i64, (f64, u32)> = HashMap::new();
+        let points = series
+            .into_iter()
+            .filter(|s| s.var == TEMPERATURE_VAR)
+            .flat_map(|s| s.points);
+        for (t, v) in points.filter(|(_, v)| v.is_finite()) {
+            let e = acc.entry(t).or_default();
+            e.0 += v;
+            e.1 += 1;
+        }
+        acc.into_iter()
+            .map(|(t, (sum, n))| (t, sum / f64::from(n)))
+            .collect()
+    };
+    let (tail_series, regular): (Vec<_>, Vec<_>) =
+        series.into_iter().partition(|s| Some(s.model.as_str()) == tail);
+    let mut quarters = mean(regular);
+    for (t, v) in mean(tail_series) {
+        quarters.entry(t).or_insert(v);
+    }
+    let mut hours: Vec<(i64, f64)> = hourly_means(quarters).into_iter().collect();
+    hours.sort_by_key(|h| h.0);
+    hours
+}
+
+/// The load profile's temperature correction for one plan: the hourly temperatures
+/// it compares, and the slopes fitted on the profile's errors of the last weeks.
+struct LoadCorrection {
+    /// °C by hour start: the request's history, and the plan's weather for the hours
+    /// that has (from yesterday on, and fetched more often than the history).
+    temps: HashMap<i64, f64>,
+    correction: Correction,
+}
+
+impl LoadCorrection {
+    /// `None` when the request has no temperature history: the plain profile is used.
+    /// `until` is the start of the current hour; the fit only uses hours before it.
+    fn fit(
+        req: &PlanRequest,
+        weather: &HashMap<i64, WeatherSlot>,
+        profile: &ProfileForecaster,
+        load: &[(i64, f64)],
+        until: i64,
+    ) -> Option<Self> {
+        if req.temperature_history.is_empty() {
+            return None;
+        }
+        let finite = |&(_, v): &(i64, f64)| v.is_finite();
+        let mut temps: HashMap<i64, f64> = req.temperature_history.iter().copied().filter(finite).collect();
+        temps.extend(hourly_means(
+            weather.values().map(|w| (w.start, w.temp_air)).filter(finite),
+        ));
+        let actual: HashMap<i64, f64> = load.iter().copied().collect();
+        let correction = temperature::fit_recent(profile, &actual, &temps, until, temperature::FIT_DAYS);
+        Some(Self { temps, correction })
+    }
+
+    /// Whether the fit found a slope: without one the profile needs no correcting.
+    fn active(&self) -> bool {
+        self.correction != Correction::NONE
+    }
+
+    /// The corrected forecast for `hour`; `None` without a temperature for the hour
+    /// or for one of its reference days.
+    fn forecast(&self, profile: &ProfileForecaster, hour: i64) -> Option<f64> {
+        let temp = *self.temps.get(&hour)?;
+        temperature::corrected(profile, &self.temps, self.correction, hour, temp)
+    }
 }
 
 /// Average the regular models, then fill the slots none of them has from the
@@ -384,6 +492,28 @@ pub fn plan(req: &PlanRequest) -> Result<PlanResponse> {
     let load_fc = ProfileForecaster::new(&load_history, tz, country, ProfileOptions::default());
     let mean_load = load_history.iter().map(|x| x.1).sum::<f64>() / load_history.len() as f64;
     let mut load_fallback = 0;
+    // Corrected for temperature when the host passed the temperatures of the load history.
+    let this_hour = start - start.rem_euclid(3600);
+    let load_correction = LoadCorrection::fit(req, &weather, &load_fc, &load_history, this_hour);
+    let (mut load_corrected, mut load_uncorrected) = (0usize, 0usize);
+    // One load forecast per hour, shared by the hour's slots: the value, and whether
+    // it is the profile (corrected or not) or, without a profile, nothing.
+    let mut last_load: Option<(i64, Option<(f64, bool)>)> = None;
+    let mut hour_load = |hour: i64| match last_load {
+        Some((h, v)) if h == hour => v,
+        _ => {
+            let corrected = load_correction
+                .as_ref()
+                .filter(|c| c.active())
+                .and_then(|c| c.forecast(&load_fc, hour));
+            let v = match corrected {
+                Some(w) => Some((w, true)),
+                None => load_fc.forecast(hour).map(|w| (w, false)),
+            };
+            last_load = Some((hour, v));
+            v
+        }
+    };
 
     // Prices: published where known, else forecast wholesale through the tariff:
     // the similar-day profile, corrected for wind and solar when that has done better
@@ -433,10 +563,17 @@ pub fn plan(req: &PlanRequest) -> Result<PlanResponse> {
     for (i, pv_w) in pv.iter().enumerate() {
         let t = start + i as i64 * step;
         let hour = t - t.rem_euclid(3600);
-        let load = load_fc.forecast(hour).unwrap_or_else(|| {
-            load_fallback += 1;
-            mean_load
-        });
+        let load = match hour_load(hour) {
+            Some((w, corrected)) => {
+                load_corrected += usize::from(corrected);
+                load_uncorrected += usize::from(!corrected);
+                w
+            }
+            None => {
+                load_fallback += 1;
+                mean_load
+            }
+        };
         let known = req.known_prices.iter().find(|p| p.start <= t && t < p.end);
         // Without a known price, a published wholesale price through the tariff.
         let published = known
@@ -480,6 +617,16 @@ pub fn plan(req: &PlanRequest) -> Result<PlanResponse> {
     if load_fallback > 0 {
         warnings.push(format!(
             "load profile missing for {load_fallback} slots; used the historical mean"
+        ));
+    }
+    let load_temperature = load_correction.as_ref().map(|c| LoadTemperature {
+        heating_w_per_degree: c.correction.beta_heat,
+        cooling_w_per_degree: c.correction.beta_cool,
+        slots: load_corrected,
+    });
+    if load_correction.as_ref().is_some_and(LoadCorrection::active) && load_uncorrected > 0 {
+        warnings.push(format!(
+            "no temperature for {load_uncorrected} slots or their reference days; load not corrected there"
         ));
     }
     if price_fallback > 0 {
@@ -550,6 +697,7 @@ pub fn plan(req: &PlanRequest) -> Result<PlanResponse> {
         slots,
         pv_hourly: pv_hourly(req, &weather, tz, start, start + n as i64 * step),
         price_forecast: Some(price_forecast),
+        load_temperature,
         warnings,
     })
 }
@@ -683,6 +831,7 @@ mod tests {
             wholesale_history: vec![],
             price_drivers: None,
             weather: Some(weather),
+            temperature_history: vec![],
         }
     }
 
@@ -771,6 +920,10 @@ mod tests {
             for k in ["check_days", "profile_mae", "regression_mae", "anchor_offset"] {
                 pf.remove(k);
             }
+        }
+        // Null by design without a temperature history.
+        if v["load_temperature"].is_null() {
+            v.as_object_mut().unwrap().remove("load_temperature");
         }
         assert!(!v.to_string().contains("null"), "{out}");
     }
@@ -1984,6 +2137,7 @@ mod tests {
         assert_eq!(
             keys(&v),
             [
+                "load_temperature",
                 "price_forecast",
                 "pv_hourly",
                 "slots",
@@ -2032,5 +2186,218 @@ mod tests {
             ]
         );
         assert!(resp.summary.cost.is_finite());
+    }
+
+    /// A house that heats: 30 days of hourly load that is 40 W higher per °C below 12,
+    /// the temperatures of those days (4 to 12 °C, another level each UTC day), and a
+    /// weather forecast of `forecast_temp` °C.
+    fn heated_request(forecast_temp: f64) -> PlanRequest {
+        let mut r = request(1_781_000_000);
+        let temp = |t: i64| 4.0 + ((t.div_euclid(86_400) * 7) % 9) as f64;
+        let this_hour = r.now - r.now.rem_euclid(3600);
+        let hours = (1..=30 * 24).rev().map(|k| this_hour - k * 3600);
+        r.load_history = hours
+            .clone()
+            .map(|t| (t, 300.0 + 40.0 * (12.0 - temp(t))))
+            .collect();
+        r.temperature_history = hours.map(|t| (t, temp(t))).collect();
+        for w in r.weather.as_mut().unwrap() {
+            w.temp_air = forecast_temp;
+        }
+        r
+    }
+
+    fn temperature_warnings(resp: &PlanResponse) -> Vec<&String> {
+        resp.warnings
+            .iter()
+            .filter(|w| w.contains("temperature"))
+            .collect()
+    }
+
+    #[test]
+    fn a_cold_forecast_raises_the_load_of_a_house_that_heats() {
+        // Freezing point: 12 °C below the heating base, colder than any day in the history.
+        let r = heated_request(0.0);
+        let resp = plan(&r).unwrap();
+        let fit = resp.load_temperature.unwrap();
+        assert!((fit.heating_w_per_degree - 40.0).abs() < 1.0, "{fit:?}");
+        assert_eq!((fit.cooling_w_per_degree, fit.slots), (0.0, 96));
+        assert!(temperature_warnings(&resp).is_empty(), "{:?}", resp.warnings);
+        // 300 W plus 40 W for each of the 12 degrees, whatever the reference days were.
+        for s in &resp.slots {
+            assert!((s.load_w - 780.0).abs() < 15.0, "{s:?}");
+        }
+        // The plain profile only knows the days it has seen: 300 to 620 W.
+        let mut plain = r.clone();
+        plain.temperature_history.clear();
+        let without = plan(&plain).unwrap();
+        assert_eq!(without.load_temperature, None);
+        assert!(without.slots.iter().all(|s| s.load_w < 625.0));
+        assert!(resp.summary.load_kwh_24h > without.summary.load_kwh_24h + 5.0);
+        // A forecast as mild as the warmest days: less load than the profile says.
+        let mild = plan(&heated_request(12.0)).unwrap();
+        for s in &mild.slots {
+            assert!((s.load_w - 300.0).abs() < 10.0, "{s:?}");
+        }
+        assert_no_nan(&serde_json::to_string(&resp).unwrap());
+    }
+
+    #[test]
+    fn a_house_that_does_not_follow_the_temperature_keeps_its_profile() {
+        // Never colder than 12 °C or warmer than 18 °C: nothing to learn a slope from.
+        let mut r = heated_request(15.0);
+        for (t, temp) in &mut r.temperature_history {
+            *temp = 13.0 + (t.div_euclid(86_400) % 5) as f64;
+        }
+        let resp = plan(&r).unwrap();
+        assert_eq!(
+            resp.load_temperature,
+            Some(LoadTemperature {
+                heating_w_per_degree: 0.0,
+                cooling_w_per_degree: 0.0,
+                slots: 0
+            })
+        );
+        assert!(temperature_warnings(&resp).is_empty(), "{:?}", resp.warnings);
+        let mut plain = r.clone();
+        plain.temperature_history.clear();
+        assert_eq!(plan(&plain).unwrap().slots, resp.slots);
+    }
+
+    #[test]
+    fn a_load_history_of_a_few_days_is_not_corrected_yet() {
+        // A new install: five days of load. The slope a fit would find is not trusted yet.
+        let mut r = heated_request(0.0);
+        let since = r.now - 5 * 86_400;
+        r.load_history.retain(|&(t, _)| t >= since);
+        let resp = plan(&r).unwrap();
+        assert_eq!(
+            resp.load_temperature,
+            Some(LoadTemperature {
+                heating_w_per_degree: 0.0,
+                cooling_w_per_degree: 0.0,
+                slots: 0
+            })
+        );
+        assert!(temperature_warnings(&resp).is_empty(), "{:?}", resp.warnings);
+        let mut plain = r.clone();
+        plain.temperature_history.clear();
+        assert_eq!(plan(&plain).unwrap().slots, resp.slots);
+        // With ten days it is.
+        let mut r = heated_request(0.0);
+        let since = r.now - 10 * 86_400;
+        r.load_history.retain(|&(t, _)| t >= since);
+        assert!(plan(&r).unwrap().load_temperature.unwrap().heating_w_per_degree > 30.0);
+    }
+
+    #[test]
+    fn a_reference_day_without_a_temperature_leaves_its_hour_uncorrected_with_a_warning() {
+        let mut r = heated_request(0.0);
+        // Yesterday at the hour that starts five hours from now: a reference day of that hour.
+        let this_hour = r.now - r.now.rem_euclid(3600);
+        let target = this_hour + 5 * 3600;
+        r.temperature_history.retain(|&(t, _)| t != target - 86_400);
+        // And a value that is not a number counts as missing too: the hour after it.
+        let not_a_number = target + 3600 - 86_400;
+        for h in r.temperature_history.iter_mut().filter(|h| h.0 == not_a_number) {
+            h.1 = f64::NAN;
+        }
+        let resp = plan(&r).unwrap();
+        assert_eq!(resp.load_temperature.unwrap().slots, 96 - 8);
+        assert_eq!(
+            temperature_warnings(&resp),
+            ["no temperature for 8 slots or their reference days; load not corrected there"]
+        );
+        for s in &resp.slots {
+            let uncorrected = (target..target + 7200).contains(&s.start);
+            assert_eq!(s.load_w < 625.0, uncorrected, "{s:?}");
+        }
+        assert_no_nan(&serde_json::to_string(&resp).unwrap());
+    }
+
+    #[test]
+    fn the_weather_of_the_plan_fills_the_hours_after_the_temperature_history() {
+        // The history was fetched a day ago, so it ends a day before the load does. The
+        // plan's weather reaches back to yesterday and has those hours.
+        let mut r = heated_request(0.0);
+        let this_hour = r.now - r.now.rem_euclid(3600);
+        let temp_of: HashMap<i64, f64> = r.temperature_history.iter().copied().collect();
+        r.temperature_history.retain(|&(t, _)| t < this_hour - 86_400);
+        let stale = plan(&r).unwrap();
+        assert!(!temperature_warnings(&stale).is_empty(), "{:?}", stale.warnings);
+        let past: Vec<WeatherSlot> = (1..=96)
+            .map(|k| this_hour - k * 900)
+            .map(|t| WeatherSlot {
+                start: t,
+                ghi: 0.0,
+                dni: 0.0,
+                dhi: 0.0,
+                temp_air: temp_of[&(t - t.rem_euclid(3600))],
+                wind_speed: 3.0,
+            })
+            .collect();
+        r.weather.as_mut().unwrap().extend(past);
+        let resp = plan(&r).unwrap();
+        assert!(temperature_warnings(&resp).is_empty(), "{:?}", resp.warnings);
+        assert_eq!(resp.load_temperature.unwrap().slots, 96);
+        assert_eq!(resp.slots, plan(&heated_request(0.0)).unwrap().slots);
+    }
+
+    #[test]
+    fn temperature_history_json_round_trip() {
+        let r = heated_request(0.0);
+        let json = serde_json::to_string(&r).unwrap();
+        let back: PlanRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.temperature_history, r.temperature_history);
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(v["temperature_history"][0].is_array());
+        // Optional: a request without it plans on the plain profile.
+        v.as_object_mut().unwrap().remove("temperature_history");
+        let out = crate::plan_json(&v.to_string()).unwrap();
+        let resp: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(resp["load_temperature"].is_null());
+        // The response's figures, and a response from an engine that had none.
+        let out = crate::plan_json(&json).unwrap();
+        let mut resp: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(resp["load_temperature"]["slots"], 96);
+        assert!(resp["load_temperature"]["heating_w_per_degree"].as_f64().unwrap() > 39.0);
+        assert_eq!(resp["load_temperature"]["cooling_w_per_degree"], 0.0);
+        let parsed: PlanResponse = serde_json::from_value(resp.clone()).unwrap();
+        assert_eq!(parsed.load_temperature.unwrap().slots, 96);
+        resp.as_object_mut().unwrap().remove("load_temperature");
+        let old: PlanResponse = serde_json::from_value(resp).unwrap();
+        assert_eq!(old.load_temperature, None);
+    }
+
+    #[test]
+    fn hourly_temperature_averages_the_models_and_fills_from_the_tail() {
+        let series = |model: &str, var: &str, points: Vec<(i64, f64)>| WeatherSeries {
+            model: model.into(),
+            var: var.into(),
+            points,
+        };
+        let quarters = |from: i64, n: i64, v: f64| (0..n).map(|k| (from + k * 900, v)).collect::<Vec<_>>();
+        let all = vec![
+            // Model a: the first hour, half of the second, and a value that is not a number.
+            series(
+                "a",
+                TEMPERATURE_VAR,
+                [quarters(0, 6, 10.0), vec![(5400, f64::NAN)]].concat(),
+            ),
+            series("b", TEMPERATURE_VAR, quarters(0, 8, 14.0)),
+            // The tail model has four hours, the last one short of a quarter.
+            series("tail", TEMPERATURE_VAR, quarters(0, 15, 20.0)),
+            series("a", "wind_speed_10m", quarters(0, 16, 99.0)),
+        ];
+        assert_eq!(
+            hourly_temperature(all.clone(), Some("tail")),
+            // Both models; then a for half the hour (12, 12, 14, 14); then the tail alone.
+            vec![(0, 12.0), (3600, 13.0), (7200, 20.0)]
+        );
+        // Without a tail model it is one of the models.
+        let merged = hourly_temperature(all, None);
+        assert_eq!(merged.len(), 3);
+        assert!((merged[0].1 - 44.0 / 3.0).abs() < 1e-12, "{merged:?}");
+        assert!(hourly_temperature(Vec::new(), Some("tail")).is_empty());
     }
 }

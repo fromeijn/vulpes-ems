@@ -61,6 +61,9 @@ pub mod keys {
     /// day ahead (hourly; `vulpes_price::wholesale::DriverRow`).
     pub const PRICE_DRIVER_WIND: &str = "price.driver.wind";
     pub const PRICE_DRIVER_SOLAR: &str = "price.driver.solar";
+    /// Air temperature at the house from the weather models (°C, hourly mean): what the
+    /// load forecast's temperature correction compares the coming hours with.
+    pub const TEMPERATURE: &str = "weather.temperature";
     /// Energy from and to the grid, from PV, into and out of the battery (kWh per hour).
     pub const GRID_IMPORT: &str = "grid.import";
     pub const GRID_EXPORT: &str = "grid.export";

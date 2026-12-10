@@ -33,16 +33,39 @@ The default is the weighted **mean**. A weighted median has a lower hourly MAE, 
 
 ## Temperature-anomaly correction
 
-A profile already reflects the recent temperature regime. It cannot anticipate a change, such as a heatwave starting tomorrow.
+A profile already reflects the recent temperature regime. It cannot anticipate a change, such as a cold spell or a heatwave starting tomorrow.
 
 The correction regresses the profile's past errors on how the target hour's cooling and heating demand differs from the reference days the profile used:
 
 - cooling degree-hours: `max(0, T − 18 °C)`
 - heating degree-hours: `max(0, 12 °C − T)`
 
-The fit is a non-negative ridge least squares. It is refitted daily on past days only, and the target day uses the day-ahead temperature forecast.
+The fit is a non-negative ridge least squares: one slope for heating and one for cooling, in W per °C. More heating or cooling demand never lowers the load, and with few or small anomalies the slopes stay near zero. A house whose load does not follow the temperature gets slopes of zero and keeps its plain profile.
 
-No appliance metering is needed. Temperature-driven loads such as air conditioners are captured through their effect on total load.
+No appliance metering is needed. Temperature-driven loads such as heat pumps and air conditioners are captured through their effect on total load.
+
+### In the planner
+
+Each plan fits the correction on the last 28 days:
+
+1. For each of those hours, the profile's forecast from the days before it is compared with the measured load: the error.
+2. The hour's temperature is compared with the temperature on the reference days of that forecast: the anomaly, in degree-hours.
+3. The slopes are fitted on these pairs, once there are 7 days of them. In the first days of a load history the profile itself still moves, and a slope fitted on its errors comes out too steep.
+
+The forecast for a coming hour is then the profile plus the slopes times that hour's anomaly: the forecast temperature against the temperature on the hour's reference days. It never goes below zero.
+
+The plan's `load_temperature` holds the two slopes and the number of slots that were corrected.
+
+**The temperatures** are hourly means of the weather models the plan itself uses, so the past and the forecast are comparable:
+
+- for past hours, Open-Meteo's archived short-range forecasts at the house, over the days of the load history and one more;
+- for the hours from yesterday on, the plan's own weather forecast, which is fetched every hour.
+
+The integration fetches the past once a day, only from the last known day on, and keeps it in the history file (`weather.temperature`), so a restart only fetches the missing days. A new install fetches the whole window once. A fetch that failed is tried again after an hour; meanwhile the plans run on what is there.
+
+**Without temperatures** the plan uses the plain profile: when the request has no `temperature_history` at all, and for single hours that lack a temperature for themselves or for one of their reference days. The second case gives a plan warning, because it means the history has a gap.
+
+## Evaluation
 
 ## Evaluation
 
@@ -52,12 +75,13 @@ Baselines:
 - the last known day at the same hour (roughly what "naive" forecasters do day-ahead);
 - the same hour last week.
 
-It also scores ways to follow a change in level faster than the profile's half-life allows, none of which the planner uses:
-- a shorter half-life;
-- a **level factor**: the measured load of the last days divided by what the profile said for those same hours, applied to the forecast. It can be damped, or held back until the level is clearly off, so a steady house is left alone;
-- the temperature correction fitted on the last four weeks only, which is what a planner with two months of load history could do.
+The temperature correction is scored twice: fitted on every day before the forecast, and fitted on the last 28 days only, as the planner does. For the target day it uses the day-ahead temperature forecast.
 
-`--weeks even|odd` scores only the days in those ISO weeks: choose on one half, check on the other. `vulpes-cli replay` runs the optimizer with the level factor and with the temperature correction, and prints what each saves per year against the plain profile. A better score here is worth little when that figure can't be told from zero.
+It also scores ways to follow a change in level faster than the profile's half-life allows, which the planner does not use:
+- a shorter half-life;
+- a **level factor**: the measured load of the last days divided by what the profile said for those same hours, applied to the forecast. It can be damped, or held back until the level is clearly off, so a steady house is left alone.
+
+`--weeks even|odd` scores only the days in those ISO weeks: choose on one half, check on the other. `vulpes-cli replay` runs the optimizer with the level factor and with the temperature correction, and prints what each saves per year against the plain profile. The replay fits the correction as the planner does: on the last 28 days, with the 60 days of load history a planner gets. A better score here is worth little when that figure can't be told from zero.
 
 How much the profile gains over these baselines differs from house to house: it depends on how regular the household is and on how much of the load follows the temperature. `vulpes-cli eval-load` scores the profile and both baselines on your own data.
 
