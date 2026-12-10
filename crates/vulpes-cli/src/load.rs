@@ -174,7 +174,7 @@ pub(crate) fn evaluate(
         e.correction.beta_cool, bases.cool_base, e.correction.beta_heat, bases.heat_base
     );
     println!(
-        "{} hours, mean load {:.0} W; forecasts issued 12:00 UTC the day before",
+        "{} hours, mean load {:.0} W; forecasts issued at the last 12:00 UTC before each day",
         e.hours, e.mean_load
     );
     println!(
@@ -383,8 +383,17 @@ struct LoadEval {
     correction: Correction,
 }
 
+/// When the forecast for the local day that starts at `day_start` is issued: the last
+/// 12:00 UTC at or before that start, around the time the day-ahead prices come out.
+/// That is 11 hours before the day starts in the Netherlands (10 in summer), and
+/// between 0 and 24 hours anywhere else.
+fn issue_time(day_start: i64) -> i64 {
+    let noon = day_start - 12 * 3600;
+    noon - noon.rem_euclid(86_400) + 12 * 3600
+}
+
 /// Score every load forecasting method on each complete local day in
-/// `[from, to]`, with forecasts issued 12:00 UTC the day before. Only data
+/// `[from, to]`, with forecasts issued at [`issue_time`]. Only data
 /// before that moment is used, also for the level and for fitting the
 /// temperature correction. Only days in `weeks` are scored; the corrections
 /// learn from every day.
@@ -418,8 +427,8 @@ fn evaluate_days(
             local_midnight(day)?,
             local_midnight(day + chrono::Duration::days(1))?,
         );
-        // Issued at 12:00 UTC the day before; only data before that is used.
-        let cutoff = start - start.rem_euclid(86_400) - 12 * 3600;
+        // Only data from before the forecast is issued is used.
+        let cutoff = issue_time(start);
         let history: Vec<(i64, f64)> = all.iter().copied().filter(|&(t, _)| t < cutoff).collect();
         let hours: Vec<i64> = (0..).map(|k| start + k * 3600).take_while(|&t| t < end).collect();
         if !hours.iter().all(|t| actual.contains_key(t)) {
@@ -669,7 +678,8 @@ mod tests {
             .from_local_datetime(&target.and_hms_opt(0, 0, 0).unwrap())
             .unwrap()
             .timestamp();
-        let cutoff = start - start.rem_euclid(86_400) - 12 * 3600;
+        let cutoff = issue_time(start);
+        assert_eq!(start - cutoff, 11 * 3600);
         let mut changed = base.clone();
         for (t, v) in &mut changed {
             if (cutoff..start).contains(t) {
@@ -692,6 +702,70 @@ mod tests {
             }
         }
         assert_eq!(run(&base), run(&later));
+    }
+
+    #[test]
+    fn forecasts_are_issued_at_the_last_noon_utc_before_the_local_day() {
+        let start = |tz: Tz, day: &str| {
+            tz.from_local_datetime(&date(day).and_hms_opt(0, 0, 0).unwrap())
+                .unwrap()
+                .timestamp()
+        };
+        let noon_utc = |day: &str| date(day).and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp();
+        // East of UTC the local day starts on the UTC date before: its noon, not the one
+        // a day earlier. 11 hours ahead in winter, 10 in summer.
+        let amsterdam = chrono_tz::Europe::Amsterdam;
+        assert_eq!(issue_time(start(amsterdam, "2026-02-10")), noon_utc("2026-02-09"));
+        assert_eq!(issue_time(start(amsterdam, "2026-07-10")), noon_utc("2026-07-09"));
+        // At UTC and west of it: noon of the date before.
+        assert_eq!(
+            issue_time(start(chrono_tz::UTC, "2026-02-10")),
+            noon_utc("2026-02-09")
+        );
+        let new_york = chrono_tz::America::New_York;
+        assert_eq!(issue_time(start(new_york, "2026-02-10")), noon_utc("2026-02-09"));
+        // More than 12 hours east the day starts before noon UTC of the date before.
+        let auckland = chrono_tz::Pacific::Auckland;
+        assert_eq!(issue_time(start(auckland, "2026-02-10")), noon_utc("2026-02-08"));
+        // Always before the day starts, and less than a day before.
+        for tz in [
+            amsterdam,
+            chrono_tz::UTC,
+            new_york,
+            auckland,
+            chrono_tz::Asia::Kolkata,
+        ] {
+            for day in ["2026-01-15", "2026-03-29", "2026-07-01", "2026-10-25"] {
+                let s = start(tz, day);
+                let lead = s - issue_time(s);
+                assert!((0..86_400).contains(&lead), "{tz} {day}: {lead}");
+                assert_eq!(issue_time(s).rem_euclid(86_400), 12 * 3600);
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_on_the_morning_before_is_known_to_the_forecast() {
+        // The load goes from 400 to 700 W on 9 Feb 06:00 UTC, six hours before the
+        // forecast for 10 Feb is issued. This used to be issued a day earlier in time
+        // zones east of UTC, so the baseline never saw the new level.
+        let change = date("2026-02-09")
+            .and_hms_opt(6, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let all = series(60, |t| if t < change { 400.0 } else { 700.0 });
+        let target = date("2026-02-10");
+        let e = evaluate_days(&all, &no_temps(), Weeks::All, target, target, TZ, Country::None).unwrap();
+        // The last known day at the same hour: for 06:00 to 12:00 UTC that is the day
+        // before, at the new level. For the other 18 hours it is still the old level.
+        let last_day = score(&e, "last known day, same hour");
+        assert_eq!(last_day.err.n, 24);
+        assert!(
+            (last_day.err.abs - 18.0 * 300.0).abs() < 1e-6,
+            "{}",
+            last_day.err.abs
+        );
     }
 
     #[test]

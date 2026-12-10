@@ -69,7 +69,7 @@ The integration fetches the past once a day, only from the last known day on, an
 
 ## Evaluation
 
-`vulpes-cli eval-load` issues each forecast at 12:00 UTC on the day before. Only data available at that moment is used, including the data used to fit the correction.
+`vulpes-cli eval-load` issues the forecast for each local day at the last 12:00 UTC before that day starts, around the time the day-ahead prices come out: 11 hours ahead in the Netherlands, 10 in summer. Only data available at that moment is used, including the data used to fit the correction.
 
 Baselines:
 - the last known day at the same hour (roughly what "naive" forecasters do day-ahead);

@@ -176,7 +176,7 @@ enum Cmd {
         #[arg(long, default_value_t = 1.0, allow_hyphen_values = true)]
         battery_power_sign: f64,
     },
-    /// Evaluate day-ahead load forecasts (issued 12:00 UTC the day before).
+    /// Evaluate day-ahead load forecasts (issued at the last 12:00 UTC before each local day).
     EvalLoad {
         #[arg(long)]
         from: NaiveDate,
