@@ -193,6 +193,10 @@ enum Cmd {
         /// Weather source for reference days' temperature.
         #[arg(long, default_value = "open-meteo-archive:knmi_harmonie_arome_netherlands")]
         temp_history: String,
+        /// Score only days in even or odd ISO weeks: choose a method on one half
+        /// and check it on the other. The methods still learn from every day.
+        #[arg(long, value_enum, default_value_t = solar::Weeks::All)]
+        weeks: solar::Weeks,
     },
     /// Fit the consumer tariff `all_in = a · wholesale + b` per calendar year.
     FitTariff {
@@ -423,14 +427,18 @@ fn main() -> Result<()> {
             country,
             temp_forecast,
             temp_history,
+            weeks,
         } => load::evaluate(
             &store,
             from,
             to,
             tz,
             parse_country(&country)?,
-            &temp_forecast,
-            &temp_history,
+            &load::TemperatureSources {
+                forecast: &temp_forecast,
+                history: &temp_history,
+            },
+            weeks,
         ),
         Cmd::FitTariff {
             pairs,

@@ -52,6 +52,13 @@ Baselines:
 - the last known day at the same hour (roughly what "naive" forecasters do day-ahead);
 - the same hour last week.
 
+It also scores ways to follow a change in level faster than the profile's half-life allows, none of which the planner uses:
+- a shorter half-life;
+- a **level factor**: the measured load of the last days divided by what the profile said for those same hours, applied to the forecast. It can be damped, or held back until the level is clearly off, so a steady house is left alone;
+- the temperature correction fitted on the last four weeks only, which is what a planner with two months of load history could do.
+
+`--weeks even|odd` scores only the days in those ISO weeks: choose on one half, check on the other. `vulpes-cli replay` runs the optimizer with the level factor and with the temperature correction, and prints what each saves per year against the plain profile. A better score here is worth little when that figure can't be told from zero.
+
 How much the profile gains over these baselines differs from house to house: it depends on how regular the household is and on how much of the load follows the temperature. `vulpes-cli eval-load` scores the profile and both baselines on your own data.
 
 ## Planned

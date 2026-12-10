@@ -9,6 +9,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 use vulpes_core::{BatteryParams, GridLimits, ModeDef, Store};
+use vulpes_load::temperature::Correction;
 use vulpes_load::{Country, ProfileForecaster, ProfileOptions};
 use vulpes_opt::{Problem, SlotInput, optimize, step, terminal_value};
 use vulpes_price::LinearTariff;
@@ -134,6 +135,11 @@ enum Strategy {
     /// The optimizer with unpublished prices from the wind/solar regression,
     /// as the engine does, instead of the plain profile.
     PriceRegression,
+    /// The optimizer with the load profile scaled to the level of the last weeks
+    /// (`load::Level::CANDIDATE`).
+    LoadLevel,
+    /// The optimizer with the load profile corrected for temperature.
+    LoadTemperature,
 }
 
 /// Every strategy, in the order of the report.
@@ -158,6 +164,8 @@ impl Strategy {
             Strategy::Oracle(Oracle::Price) => "optimizer + actual prices",
             Strategy::Perfect => "perfect foresight",
             Strategy::PriceRegression => "optimizer, price regression",
+            Strategy::LoadLevel => "optimizer, load level",
+            Strategy::LoadTemperature => "optimizer, load temperature",
         }
     }
 
@@ -169,7 +177,12 @@ impl Strategy {
             Strategy::Oracle(Oracle::Pv) => Some("PV"),
             Strategy::Oracle(Oracle::Price) => Some("prices"),
             Strategy::Perfect => Some("all three"),
-            Strategy::SelfConsume | Strategy::Rules | Strategy::Optimizer | Strategy::PriceRegression => None,
+            Strategy::SelfConsume
+            | Strategy::Rules
+            | Strategy::Optimizer
+            | Strategy::PriceRegression
+            | Strategy::LoadLevel
+            | Strategy::LoadTemperature => None,
         }
     }
 }
@@ -207,6 +220,16 @@ struct ReplayData {
     /// Price drivers by lead, like `pv_fc`; entry 0 (a day ahead) also serves
     /// as the drivers' history. Empty without price reference points.
     price_drivers: Vec<Drivers>,
+    /// Temperature for the load forecast's temperature correction; `None` without it.
+    temperature: Option<Temperature>,
+}
+
+/// Hourly air temperature at the house (°C).
+struct Temperature {
+    /// The forecast by lead, like `pv_fc`.
+    forecast: Vec<HashMap<i64, f64>>,
+    /// The short-lead archive: what the reference days and the past hours had.
+    history: HashMap<i64, f64>,
 }
 
 /// Wind and solar indices for hour `h` as forecast at `t`.
@@ -473,7 +496,14 @@ fn simulate(
     if regression && data.price_drivers.is_empty() {
         bail!("the price regression needs price drivers");
     }
-    let mut load_cache: Option<(NaiveDate, ProfileForecaster)> = None;
+    // The load forecaster of the day, with the level factor and the temperature
+    // correction fitted at the same moment.
+    let mut load_cache: Option<(NaiveDate, ProfileForecaster, f64, Correction)> = None;
+    let leveled = strategies.contains(&Strategy::LoadLevel);
+    let temperature = data
+        .temperature
+        .as_ref()
+        .filter(|_| strategies.contains(&Strategy::LoadTemperature));
     // Keyed by the local day and the end of the published prices.
     let mut price_cache: Option<((NaiveDate, i64), WholesaleForecaster, Option<WholesaleForecaster>)> = None;
     let (mut hours, mut short_hours) = (0usize, 0usize);
@@ -490,10 +520,23 @@ fn simulate(
         if load_cache.as_ref().is_none_or(|c| c.0 != today) {
             let cut = midnight(tz, today)?;
             let before: Vec<(i64, f64)> = load_hist.iter().copied().filter(|&(x, _)| x < cut).collect();
-            load_cache = Some((
-                today,
-                ProfileForecaster::new(&before, tz, Country::Netherlands, ProfileOptions::default()),
-            ));
+            let profile =
+                ProfileForecaster::new(&before, tz, Country::Netherlands, ProfileOptions::default());
+            let candidate = crate::load::Level::CANDIDATE;
+            let level = match leveled {
+                true => candidate.apply(crate::load::level(&profile, load, cut, candidate.days)),
+                false => 1.0,
+            };
+            let correction = temperature.map_or(Correction::NONE, |t| {
+                crate::load::temperature_fit(
+                    &profile,
+                    load,
+                    &t.history,
+                    cut,
+                    crate::load::TEMPERATURE_FIT_DAYS,
+                )
+            });
+            load_cache = Some((today, profile, level, correction));
         }
         // The price forecasters also when more prices are published.
         let key = (today, published_until(tz, t)?);
@@ -502,11 +545,13 @@ fn simulate(
             let (profile, with_regression) = price_forecasters(&price_hist, drivers, tz, t)?;
             price_cache = Some((key, profile, with_regression));
         }
-        let (_, load_fc) = load_cache.as_ref().expect("cache set");
+        let (_, load_fc, level, correction) = load_cache.as_ref().expect("cache set");
         let (_, price_fc, wholesale_fc) = price_cache.as_ref().expect("cache set");
         // Forecast inputs as known at t, and the actual values for the perfect-foresight bound.
         let mut fc = Vec::new();
         let mut fc_reg = Vec::new();
+        let mut fc_level = Vec::new();
+        let mut fc_temp = Vec::new();
         let mut perfect = Vec::new();
         for h in (0..horizon_h as i64).map(|k| t + k * 3600) {
             let published = published_at(tz, h) <= t;
@@ -526,6 +571,25 @@ fn simulate(
                 min_soc_wh: None,
             };
             fc.push(slot);
+            if leveled {
+                fc_level.push(SlotInput {
+                    load_w: l * level,
+                    ..slot
+                });
+            }
+            if let Some(temps) = temperature {
+                // The temperature forecast for the hour as it was at `t`; without it, the profile.
+                let corrected = temps
+                    .forecast
+                    .get(lead_days(t, h) - 1)
+                    .and_then(|f| f.get(&h))
+                    .and_then(|&temp| crate::load::temperature_anomaly(load_fc, &temps.history, h, temp))
+                    .map(|(v, d_cdh, d_hdh)| (v + correction.apply(d_cdh, d_hdh)).max(0.0));
+                fc_temp.push(SlotInput {
+                    load_w: corrected.unwrap_or(l),
+                    ..slot
+                });
+            }
             if let Some(r) = wholesale_fc {
                 // Same profile as `price_fc`, so a forecast exists for the same hours.
                 let (wind, solar) = driver_forecast(&data.price_drivers, t, h);
@@ -579,6 +643,9 @@ fn simulate(
                 }
                 Strategy::Perfect if complete => plan_mode(&perfect, soc),
                 Strategy::PriceRegression => plan_mode(&fc_reg, soc),
+                Strategy::LoadLevel => plan_mode(&fc_level, soc),
+                Strategy::LoadTemperature if temperature.is_some() => plan_mode(&fc_temp, soc),
+                Strategy::LoadTemperature => plan_mode(&fc, soc),
                 Strategy::Optimizer | Strategy::Oracle(_) | Strategy::Perfect => plan_mode(&fc, soc),
             })
             .collect();
@@ -667,16 +734,33 @@ pub(crate) fn run(store: &Store, args: &ReplayArgs<'_>) -> Result<()> {
         })?);
     }
     let price_drivers = load_price_drivers(store, args.price_wind, args.price_solar, longest)?;
+    // Temperature for the load forecast: the short-range model a day ahead and in the
+    // archive, the tail model further ahead. Without it that strategy is left out.
+    let temp = |source: &str| crate::series::hourly_forecast(store, source, "temperature_2m");
+    let mut temp_fc = vec![temp(&format!("open-meteo-day1:{}", models[0]))?];
+    for lead in 2..=longest.div_ceil(24).max(1) {
+        temp_fc.push(temp(&format!("open-meteo-day{lead}:{}", args.tail_model))?);
+    }
+    let temp_history = temp(&format!("open-meteo-archive:{}", models[0]))?;
+    let temperature = (!temp_history.is_empty() && !temp_fc[0].is_empty()).then_some(Temperature {
+        forecast: temp_fc,
+        history: temp_history,
+    });
     let data = ReplayData {
         load: all(crate::load::LOAD_KEY)?,
         pv: all(vulpes_core::keys::PV_TOTAL_POWER)?,
         price: all(args.wholesale)?,
         pv_fc,
         price_drivers,
+        temperature,
     };
     let mut strategies = ALL.to_vec();
     if !data.price_drivers.is_empty() {
         strategies.push(Strategy::PriceRegression);
+    }
+    strategies.push(Strategy::LoadLevel);
+    if data.temperature.is_some() {
+        strategies.push(Strategy::LoadTemperature);
     }
     let report = simulate(&site, &data, tz, start, end, args.horizon_h, &strategies)?;
     let Report {
@@ -752,6 +836,21 @@ pub(crate) fn run(store: &Store, args: &ReplayArgs<'_>) -> Result<()> {
             println!(
                 "\nThe wind/solar price regression saves per year against the price profile: \
                  {est:.2} ({lo:.2} to {hi:.2})"
+            );
+        }
+    }
+    let load_variants = [
+        (Strategy::LoadLevel, "scaled to the level of the last two weeks"),
+        (Strategy::LoadTemperature, "corrected for temperature"),
+    ];
+    for (s, what) in load_variants {
+        if !report.strategies.contains(&s) {
+            continue;
+        }
+        let saving = report.daily_saving(Strategy::Optimizer, s)?;
+        if let Some((est, lo, hi)) = yearly_saving(&saving, 7, 2000) {
+            println!(
+                "\nThe load forecast {what} saves per year against the profile: {est:.2} ({lo:.2} to {hi:.2})"
             );
         }
     }
@@ -920,6 +1019,7 @@ mod tests {
             price: hours.iter().map(|&h| (h, price(h))).collect(),
             pv_fc: vec![hours.iter().map(|&h| (h, 0.0)).collect(); 4],
             price_drivers: Vec::new(),
+            temperature: None,
         }
     }
 
@@ -1477,11 +1577,90 @@ mod tests {
             price: HashMap::new(),
             pv_fc: Vec::new(),
             price_drivers: Vec::new(),
+            temperature: None,
         };
         let err = simulate(&site, &empty, TZ, start, start + 86_400, 36, &ALL)
             .err()
             .unwrap();
         assert!(err.to_string().contains("no hours with complete data"));
+    }
+
+    /// The cost of `s` over `[from, to)` days after 1 Oct.
+    fn cost_of(site: &Site, d: &ReplayData, from: i64, to: i64, s: Strategy) -> f64 {
+        let strategies = [OPT, s];
+        simulate(site, d, TZ, from_oct1(from), from_oct1(to), 36, &strategies)
+            .unwrap()
+            .tally(s)
+            .unwrap()
+            .cost
+    }
+
+    #[test]
+    fn the_load_level_strategy_plans_on_the_load_of_the_last_weeks() {
+        let site = site(false);
+        // A steady house: the level factor is exactly 1, and the plan is the optimizer's.
+        let steady = data(40);
+        let (opt, level) = (
+            cost_of(&site, &steady, 27, 34, OPT),
+            cost_of(&site, &steady, 27, 34, Strategy::LoadLevel),
+        );
+        assert_eq!(opt, level);
+        // From 20 Oct the house uses three times as much. A week later the profile still
+        // says well under that; scaled to the last two weeks it is close, and the battery
+        // is charged for what the house will use.
+        let mut changed = data(40);
+        let change = from_oct1(20);
+        for (h, l) in changed.load.iter_mut() {
+            if *h >= change {
+                *l = 1500.0;
+            }
+        }
+        let (opt, level, known) = (
+            cost_of(&site, &changed, 27, 34, OPT),
+            cost_of(&site, &changed, 27, 34, Strategy::LoadLevel),
+            cost_of(&site, &changed, 27, 34, Strategy::Oracle(Oracle::Load)),
+        );
+        assert!(level < opt - 0.05, "level {level}, optimizer {opt}");
+        assert!(known <= level + 1e-9, "actual load {known}, level {level}");
+    }
+
+    #[test]
+    fn the_load_temperature_strategy_needs_temperatures_and_uses_them() {
+        let site = site(false);
+        // Without temperatures it plans on the profile, like the optimizer.
+        let plain = data(40);
+        assert_eq!(
+            cost_of(&site, &plain, 27, 34, OPT),
+            cost_of(&site, &plain, 27, 34, Strategy::LoadTemperature)
+        );
+        // A house that heats: 100 W more for every degree under 12 °C, and days that
+        // differ by up to 10 degrees. The profile averages the days; the correction
+        // knows which day is cold.
+        let temp = |h: i64| 2.0 + ((h.div_euclid(86_400) * 7) % 11) as f64;
+        let mut heated = data(40);
+        for (h, l) in heated.load.iter_mut() {
+            *l = 300.0 + 100.0 * (12.0 - temp(*h)).max(0.0);
+        }
+        let temps: HashMap<i64, f64> = heated.load.keys().map(|&h| (h, temp(h))).collect();
+        heated.temperature = Some(Temperature {
+            forecast: vec![temps.clone(); 4],
+            history: temps,
+        });
+        let (opt, corrected, known) = (
+            cost_of(&site, &heated, 27, 34, OPT),
+            cost_of(&site, &heated, 27, 34, Strategy::LoadTemperature),
+            cost_of(&site, &heated, 27, 34, Strategy::Oracle(Oracle::Load)),
+        );
+        assert!(corrected < opt - 0.05, "temperature {corrected}, optimizer {opt}");
+        assert!(
+            known <= corrected + 1e-9,
+            "actual load {known}, temperature {corrected}"
+        );
+        // A forecast for another lead only: the day-ahead hours fall back on the profile.
+        let mut late = heated;
+        late.temperature.as_mut().unwrap().forecast[0].clear();
+        let partly = cost_of(&site, &late, 27, 34, Strategy::LoadTemperature);
+        assert!(partly > corrected - 1e-9, "{partly} vs {corrected}");
     }
 
     #[test]
