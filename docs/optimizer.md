@@ -54,6 +54,15 @@ Modes that are equally active can still tie: hold and self-consume do the same w
 
 **End of horizon:** no end-SOC target is imposed. Energy left in the battery is credited at a terminal value per kWh: (the median import price over the horizon − half the wear cost, for discharging it later) × discharge efficiency (`vulpes_opt::terminal_value`). Wear takes it down to zero at most.
 
+**Full charges:** a BMS that counts charge corrects its state of charge only when the battery is really full: at the absorption voltage, typically for half an hour. Charging that stops when the reading reaches 99 % never gets there, and the reading drifts further. With "Full charge at least every" in the Battery settings, the plan fits one in (`vulpes_opt::FullCharge`):
+
+- **What counts:** an hour on end at the maximum SOC in a mode that keeps charging: a charge mode, or solar surplus. Holding a full battery doesn't count.
+- **When it is due:** the set number of days after the SOC sensor last read 100 %. From a day before that, a cheap moment is already used.
+- **What it is worth:** it is a preference, not a constraint, expressed as a share of the value of a full battery (usable energy × mean import price). From the due moment on, every day without it costs 10 % of that, plus another 10 % for each day it is overdue, and a plan that ends without it pays 50 %. A full charge normally costs far less, a price peak is worth far more: so the plan takes the cheapest hours and lets a peak go first.
+- **How it ends:** each plan starts from the measured SOC. While the sensor shows 99 % the full charge is still wanted, so charging goes on until it shows 100 %. If 3 hours of charging above 98 % within a day don't get it there, Vulpes leaves it for a day and the `full_charge` check says so.
+
+The state is a second value function (full charge still to do) next to the normal one, and a counter of the quarter hours at full. It is only computed when a full charge is due within the horizon; the optimizer then takes about twice as long. `replay --full-charge-days <N>` measures what it costs.
+
 **Reserve:** an optional minimum SOC per slot is enforced with a large penalty.
 
 **Run time:** the work is slots × SOC levels × modes. The SOC grid has a fixed 100 Wh step, so a 10 kWh battery between 10 and 100 % has 91 levels, and the 84-hour horizon has 336 slots. With 3 modes, a whole planning tick (forecasts and optimizer) takes about 10 ms of CPU on a desktop core. With 13 modes and a 40 kWh battery it takes about 70 ms, most of it in the optimizer. A Raspberry Pi 4-class board is roughly 8–12× slower, so planning stays under about a second there.

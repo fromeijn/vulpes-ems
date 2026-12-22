@@ -111,6 +111,27 @@ pub struct TemperatureRequest {
     pub weather_tail_model: Option<String>,
 }
 
+/// A full charge to fit into the plan, so that the BMS can finish absorption and
+/// correct its state of charge: an hour at the maximum SOC in a mode that keeps
+/// charging. It counts from `from` on; from `due` on the plan prefers it more
+/// and more (see [`vulpes_opt::FullCharge`]). Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FullChargeRequest {
+    pub from: i64,
+    pub due: i64,
+}
+
+/// The full charge asked for, and when the plan has it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FullChargePlan {
+    pub from: i64,
+    pub due: i64,
+    /// End of the slot in which it is complete; `null` when it is not due within
+    /// the plan, or the plan has no room for it.
+    pub planned_end: Option<i64>,
+}
+
 /// Unknown keys are rejected here and in `location`, `export`, `known_prices`,
 /// `published_wholesale` and `weather`, so that a misspelled optional key, or a key from another
 /// version like the former `export.net_metering`, cannot silently change the
@@ -172,6 +193,9 @@ pub struct PlanRequest {
     /// plan fetches the forecast from Open-Meteo itself.
     #[serde(default)]
     pub weather: Option<Vec<WeatherSlot>>,
+    /// A full charge to fit into the plan; without it the battery is only filled when it pays.
+    #[serde(default)]
+    pub full_charge: Option<FullChargeRequest>,
 }
 
 /// Hourly `(hour_start, wind index, solar index)` rows at the price reference points.
@@ -285,6 +309,9 @@ pub struct PlanResponse {
     /// `temperature_history`.
     #[serde(default)]
     pub load_temperature: Option<LoadTemperature>,
+    /// The full charge of the request; `null` when it asked for none.
+    #[serde(default)]
+    pub full_charge: Option<FullChargePlan>,
     pub warnings: Vec<String>,
 }
 

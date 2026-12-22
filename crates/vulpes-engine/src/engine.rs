@@ -1,14 +1,14 @@
 use crate::time::{day_start, local_date, local_midnight};
 use crate::{
-    Error, LoadTemperature, Location, PlanRequest, PlanResponse, PlanSummary, PriceForecast, PriceMethod,
-    Result, SlotPlan, TemperatureRequest, WeatherRequest, WeatherSlot,
+    Error, FullChargePlan, LoadTemperature, Location, PlanRequest, PlanResponse, PlanSummary, PriceForecast,
+    PriceMethod, Result, SlotPlan, TemperatureRequest, WeatherRequest, WeatherSlot,
 };
 use chrono::{DateTime, Datelike};
 use chrono_tz::Tz;
 use std::collections::{HashMap, HashSet};
 use vulpes_load::temperature::{self, Correction};
 use vulpes_load::{Country, ProfileForecaster, ProfileOptions};
-use vulpes_opt::{Problem, SlotInput, optimize, terminal_value};
+use vulpes_opt::{FullCharge, Problem, SlotInput, optimize, terminal_value};
 use vulpes_price::wholesale::{Drivers, Method, WholesaleForecaster, hourly_means};
 use vulpes_solar::model::{Weather, system_ac_power, validate_planes};
 use vulpes_solar::sun_position;
@@ -22,6 +22,10 @@ pub(crate) const WEATHER_VARS: &[&str] = &[
     "temperature_2m",
     "wind_speed_10m",
 ];
+
+/// How long a full charge stays at the maximum SOC (hours): a BMS typically wants the
+/// absorption voltage for half an hour, after a taper.
+const FULL_CHARGE_HOLD_H: f64 = 1.0;
 
 /// Longest planning horizon accepted (hours): weather forecasts do not reach further.
 pub(crate) const MAX_HORIZON_H: u32 = 240;
@@ -659,6 +663,16 @@ pub fn plan(req: &PlanRequest) -> Result<PlanResponse> {
         soc0_wh: req.soc_wh,
         terminal_value_per_kwh: terminal,
         soc_step_wh: 100.0,
+        full_charge: req.full_charge.map(|f| FullCharge {
+            from_h: (f.from - start) as f64 / 3600.0,
+            due_h: (f.due - start) as f64 / 3600.0,
+            hold_h: FULL_CHARGE_HOLD_H,
+        }),
+    });
+    let full_charge = req.full_charge.map(|f| FullChargePlan {
+        from: f.from,
+        due: f.due,
+        planned_end: plan.full_charge.map(|i| start + (i as i64 + 1) * step),
     });
     let slots: Vec<SlotPlan> = plan
         .slots
@@ -698,6 +712,7 @@ pub fn plan(req: &PlanRequest) -> Result<PlanResponse> {
         pv_hourly: pv_hourly(req, &weather, tz, start, start + n as i64 * step),
         price_forecast: Some(price_forecast),
         load_temperature,
+        full_charge,
         warnings,
     })
 }
@@ -831,6 +846,7 @@ mod tests {
             wholesale_history: vec![],
             price_drivers: None,
             weather: Some(weather),
+            full_charge: None,
             temperature_history: vec![],
         }
     }
@@ -924,6 +940,10 @@ mod tests {
         // Null by design without a temperature history.
         if v["load_temperature"].is_null() {
             v.as_object_mut().unwrap().remove("load_temperature");
+        }
+        // Null by design when no full charge was asked for.
+        if v["full_charge"].is_null() {
+            v.as_object_mut().unwrap().remove("full_charge");
         }
         assert!(!v.to_string().contains("null"), "{out}");
     }
@@ -2137,6 +2157,7 @@ mod tests {
         assert_eq!(
             keys(&v),
             [
+                "full_charge",
                 "load_temperature",
                 "price_forecast",
                 "pv_hourly",
@@ -2399,5 +2420,51 @@ mod tests {
         assert_eq!(merged.len(), 3);
         assert!((merged[0].1 - 44.0 / 3.0).abs() < 1e-12, "{merged:?}");
         assert!(hourly_temperature(Vec::new(), Some("tail")).is_empty());
+    }
+
+    #[test]
+    fn a_full_charge_is_planned_when_asked_for() {
+        let now = 1_781_000_000;
+        let mut req = request(now);
+        req.planes = vec![]; // no sun: only the grid can fill the battery
+        req.known_prices = vec![crate::KnownPrice {
+            start: now - 3600,
+            end: now + 3 * 86_400,
+            import: 0.30,
+        }];
+        let plain = plan(&req).unwrap();
+        assert_eq!(plain.full_charge, None);
+        assert!(plain.slots.iter().all(|s| s.soc_pct < 99.0));
+
+        let ask = crate::FullChargeRequest {
+            from: now - 86_400,
+            due: now,
+        };
+        req.full_charge = Some(ask);
+        let full = plan(&req).unwrap();
+        let f = full.full_charge.unwrap();
+        assert_eq!((f.from, f.due), (ask.from, ask.due));
+        let end = f.planned_end.expect("room for it within the day");
+        let held: Vec<_> = full
+            .slots
+            .iter()
+            .filter(|s| s.start >= end - 3600 && s.start < end)
+            .collect();
+        assert_eq!(held.len(), 4);
+        assert!(held.iter().all(|s| s.soc_pct > 99.99), "{held:?}");
+
+        // Due after the plan: nothing changes, and the response says it has no moment yet.
+        req.full_charge = Some(crate::FullChargeRequest {
+            from: now + 86_400,
+            due: now + 2 * 86_400,
+        });
+        let later = plan(&req).unwrap();
+        assert_eq!(later.slots, plain.slots);
+        assert_eq!(later.full_charge.unwrap().planned_end, None);
+        let text = serde_json::to_string(&later).unwrap();
+        assert_eq!(serde_json::from_str::<PlanResponse>(&text).unwrap(), later);
+        assert!(
+            serde_json::from_str::<crate::FullChargeRequest>(r#"{"from": 1, "due": 2, "x": 3}"#).is_err()
+        );
     }
 }

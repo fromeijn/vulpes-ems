@@ -31,6 +31,7 @@
           "discharge_eff": "Ontlaadrendement",
           "min_soc": "Minimale laadtoestand",
           "max_soc": "Maximale laadtoestand",
+          "full_charge_days": "Volledig laden minstens elke",
           "wear_cost": "Slijtagekosten van de batterij per opgeslagen kWh",
           "max_import_w": "Maximale netafname",
           "max_export_w": "Maximale teruglevering"
@@ -40,6 +41,7 @@
           "charge_eff": "Rendement in één richting, van het net de batterij in (0,95 = 95%). Het totale rendement is laad- × ontlaadrendement.",
           "discharge_eff": "Rendement in één richting, van de batterij naar het huis of het net.",
           "min_soc": "De laagste laadtoestand die de batterij mag bereiken. Moet onder het maximum liggen.",
+          "full_charge_days": "Voor batterijen waarvan de gemeten laadtoestand wegloopt, zoals bij veel BMS'en die de lading tellen: die corrigeren hem pas als de batterij helemaal vol is. Vulpes plant dan een volledige lading op het goedkoopste moment en laadt door tot de sensor 100 % aangeeft. 7 dagen is een goed begin; 0 voor nooit. Vereist een maximale laadtoestand van 100 %, en de modus Laden als de zon alleen de batterij niet vult.",
           "wear_cost": "Kosten van batterijslijtage per kWh die de batterij in gaat en er weer uit komt. Vulpes laadt en ontlaadt alleen als het prijsverschil hoger is dan dit, boven op de verliezen. Batterijprijs ÷ (bruikbare capaciteit × verwachte volle cycli) is het maximum. Een batterij veroudert meestal voordat die cycli bereikt zijn, dus een lagere waarde is redelijk; bij 0 laadt en ontlaadt Vulpes voor elke winst.",
           "max_import_w": "Volgt uit de hoofdzekering, bijvoorbeeld 3 × 25 A × 230 V = 17250 W.",
           "max_export_w": "Het maximale vermogen dat je mag terugleveren; vaak gelijk aan de afnamegrens."
@@ -151,6 +153,7 @@
       "no_statistics": "Geen uurstatistieken in de afgelopen 60 dagen voor: {statistic}. Er is een state_class en enige historie nodig.",
       "no_complete_hours": "Er is in de afgelopen 60 dagen geen uur waarin alle gekozen statistieken gegevens hebben, dus het huisverbruik kan niet worden berekend.",
       "soc_range": "De minimale laadtoestand moet onder de maximale liggen.",
+      "full_charge_max_soc": "Regelmatig volledig laden vereist een maximale laadtoestand van 100 %.",
       "export_needs_import_a": "Met Afname a op 0 volgt de prijs de markt niet, dus de terugleverprijs kan dat ook niet. Zet Teruglevering a op 0 en vul de vaste terugleverprijs in bij Teruglevering b.",
       "charge_w_too_high": "Het laadvermogen is hoger dan het maximale laadvermogen (batterijvermogen) of de maximale netafname (netsetpoint).",
       "discharge_w_too_high": "Het ontlaadvermogen is hoger dan het maximale ontlaadvermogen (batterijvermogen) of de maximale teruglevering (netsetpoint).",
@@ -204,6 +207,7 @@
           "discharge_eff": "Ontlaadrendement",
           "min_soc": "Minimale laadtoestand",
           "max_soc": "Maximale laadtoestand",
+          "full_charge_days": "Volledig laden minstens elke",
           "wear_cost": "Slijtagekosten van de batterij per opgeslagen kWh",
           "max_import_w": "Maximale netafname",
           "max_export_w": "Maximale teruglevering"
@@ -213,6 +217,7 @@
           "charge_eff": "Rendement in één richting, van het net de batterij in (0,95 = 95%). Het totale rendement is laad- × ontlaadrendement.",
           "discharge_eff": "Rendement in één richting, van de batterij naar het huis of het net.",
           "min_soc": "De laagste laadtoestand die de batterij mag bereiken. Moet onder het maximum liggen.",
+          "full_charge_days": "Voor batterijen waarvan de gemeten laadtoestand wegloopt, zoals bij veel BMS'en die de lading tellen: die corrigeren hem pas als de batterij helemaal vol is. Vulpes plant dan een volledige lading op het goedkoopste moment en laadt door tot de sensor 100 % aangeeft. 7 dagen is een goed begin; 0 voor nooit. Vereist een maximale laadtoestand van 100 %, en de modus Laden als de zon alleen de batterij niet vult.",
           "wear_cost": "Kosten van batterijslijtage per kWh die de batterij in gaat en er weer uit komt. Vulpes laadt en ontlaadt alleen als het prijsverschil hoger is dan dit, boven op de verliezen. Batterijprijs ÷ (bruikbare capaciteit × verwachte volle cycli) is het maximum. Een batterij veroudert meestal voordat die cycli bereikt zijn, dus een lagere waarde is redelijk; bij 0 laadt en ontlaadt Vulpes voor elke winst.",
           "max_import_w": "Volgt uit de hoofdzekering, bijvoorbeeld 3 × 25 A × 230 V = 17250 W.",
           "max_export_w": "Het maximale vermogen dat je mag terugleveren; vaak gelijk aan de afnamegrens."
@@ -324,6 +329,7 @@
       "no_statistics": "Geen uurstatistieken in de afgelopen 60 dagen voor: {statistic}. Er is een state_class en enige historie nodig.",
       "no_complete_hours": "Er is in de afgelopen 60 dagen geen uur waarin alle gekozen statistieken gegevens hebben, dus het huisverbruik kan niet worden berekend.",
       "soc_range": "De minimale laadtoestand moet onder de maximale liggen.",
+      "full_charge_max_soc": "Regelmatig volledig laden vereist een maximale laadtoestand van 100 %.",
       "export_needs_import_a": "Met Afname a op 0 volgt de prijs de markt niet, dus de terugleverprijs kan dat ook niet. Zet Teruglevering a op 0 en vul de vaste terugleverprijs in bij Teruglevering b.",
       "charge_w_too_high": "Het laadvermogen is hoger dan het maximale laadvermogen (batterijvermogen) of de maximale netafname (netsetpoint).",
       "discharge_w_too_high": "Het ontlaadvermogen is hoger dan het maximale ontlaadvermogen (batterijvermogen) of de maximale teruglevering (netsetpoint).",

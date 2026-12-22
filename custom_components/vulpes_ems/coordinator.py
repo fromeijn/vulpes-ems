@@ -86,6 +86,8 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._temperature_tried: float | None = None
         self._temperature_for: dict[str, float] | None = None
         self._stats: dict[str, list] = {}
+        # When the battery was last full, from the history file (None until it was read).
+        self._full_charge: dict[str, Any] | None = None
         # Agreement with the user's mode entity today, counted from the history file.
         self.agree = 0
         self.compared = 0
@@ -162,6 +164,7 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._wholesale = cache["wholesale"]
         self._drivers["past"] = cache["price_drivers_past"] or None
         self._temperature = cache["temperature_history"]
+        self._full_charge = cache["full_charge"]
         _LOGGER.debug(
             "From the history file: %d wholesale hours, %d price driver hours, %d temperature hours",
             len(self._wholesale),
@@ -302,6 +305,7 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.agrees_now = out["agrees_now"]
         self.newest_energy_ts = out["newest_energy_ts"]
         self.energy_until = out["energy_until"]
+        self._full_charge = out["full_charge"]
 
     def _safe_command(self) -> dict[str, Any]:
         return ha("safe_command", cfg=self.cfg, now=dt_util.utcnow().timestamp(), fallback=False)
@@ -576,6 +580,7 @@ class VulpesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "price_drivers": drivers,
             "weather": weather,
             "temperature_history": temperature,
+            "full_charge": self._full_charge,
         }
         try:
             raw = await self.hass.async_add_executor_job(vulpes_ems.plan_ha, dumps(request))

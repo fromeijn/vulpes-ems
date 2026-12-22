@@ -26,6 +26,7 @@ CONF_DISCHARGE_EFF = "discharge_eff"
 CONF_MIN_SOC = "min_soc"
 CONF_MAX_SOC = "max_soc"
 CONF_WEAR_COST = "wear_cost"
+CONF_FULL_CHARGE_DAYS = "full_charge_days"
 CONF_MAX_IMPORT_W = "max_import_w"
 CONF_MAX_EXPORT_W = "max_export_w"
 

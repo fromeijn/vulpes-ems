@@ -113,6 +113,8 @@ pub struct RecordResponse {
     pub newest_energy_ts: Option<i64>,
     /// The slot records of the local day from `day_start`, up to now.
     pub today: Vec<PlanSlotRecord>,
+    /// When the battery was last full, for planning the next full charge.
+    pub full_charge: FullChargeState,
     pub warnings: Vec<String>,
 }
 
@@ -319,7 +321,58 @@ pub fn record(store: &mut Store, req: &RecordRequest) -> Result<RecordResponse> 
         forecasts_written,
         newest_energy_ts: store.last_sample_ts(keys::GRID_IMPORT, 3600)?,
         today,
+        full_charge: full_charge_state(store, req.now)?,
         warnings,
+    })
+}
+
+/// A state of charge reading from here on is a full battery (%). A BMS that counts
+/// charge typically shows 99 % until absorption is complete, and 100 % only then.
+pub const FULL_SOC_PCT: f64 = 99.5;
+/// Charging from this reading on without reaching full is an attempt at a full charge (%).
+const NEARLY_FULL_PCT: f64 = 98.0;
+/// An attempt this long without a full reading has failed.
+pub const FULL_CHARGE_TRY_S: i64 = 3 * 3600;
+/// Attempts are counted over this long, and a failed one is not tried again for as long.
+pub const FULL_CHARGE_PAUSE_S: i64 = 24 * 3600;
+/// How far back the last full charge is looked for: beyond the longest interval.
+const FULL_CHARGE_LOOKBACK_S: i64 = 60 * 86_400;
+
+/// The last full charge, from the recorded state of charge.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct FullChargeState {
+    /// The last quarter hour that read full; `None` when none did lately.
+    pub last_full: Option<i64>,
+    /// The end of an attempt that charged for [`FULL_CHARGE_TRY_S`] near full in the last
+    /// [`FULL_CHARGE_PAUSE_S`], without a full reading since.
+    pub failed_at: Option<i64>,
+}
+
+/// [`FullChargeState`] at `now`.
+pub fn full_charge_state(store: &Store, now: i64) -> Result<FullChargeState> {
+    let soc: BTreeMap<i64, f64> = store
+        .samples(keys::SOC, SLOT_S, now - FULL_CHARGE_LOOKBACK_S, now + 1)?
+        .into_iter()
+        .collect();
+    let last_full = soc
+        .iter()
+        .rev()
+        .find(|(_, v)| **v >= FULL_SOC_PCT)
+        .map(|(t, _)| *t);
+    let since = (now - FULL_CHARGE_PAUSE_S).max(last_full.map_or(i64::MIN, |t| t + 1));
+    let tries: Vec<i64> = store
+        .plan_slots(since, now + 1)?
+        .into_iter()
+        .filter(|s| {
+            let charge = s.mode.as_deref().and_then(|m| m.split(':').next()) == Some("charge");
+            charge && s.active && s.followed && soc.get(&s.ts).is_some_and(|v| *v >= NEARLY_FULL_PCT)
+        })
+        .map(|s| s.ts)
+        .collect();
+    let failed = tries.len() as i64 * SLOT_S >= FULL_CHARGE_TRY_S;
+    Ok(FullChargeState {
+        last_full,
+        failed_at: tries.last().filter(|_| failed).map(|t| t + SLOT_S),
     })
 }
 
@@ -407,12 +460,15 @@ pub struct Cache {
     pub price_drivers_past: Vec<DriverRow>,
     #[serde(default)]
     pub temperature_history: Vec<(i64, f64)>,
+    /// When the battery was last full, as of `now`.
+    #[serde(default)]
+    pub full_charge: FullChargeState,
 }
 
 /// Read the fetched history back: the prices and their drivers from `prices_from`
-/// on, the temperature from `temperature_from` on. An hour with only one of the
+/// on, the temperature from `temperature_from` on, and the last full charge at `now`. An hour with only one of the
 /// driver indices keeps the other as `None`.
-pub fn cache(store: &Store, prices_from: i64, temperature_from: i64) -> Result<Cache> {
+pub fn cache(store: &Store, now: i64, prices_from: i64, temperature_from: i64) -> Result<Cache> {
     let mut drivers: BTreeMap<i64, (Option<f64>, Option<f64>)> = BTreeMap::new();
     for (t, v) in store.samples(keys::PRICE_DRIVER_WIND, 3600, prices_from, i64::MAX)? {
         drivers.entry(t).or_default().0 = Some(v);
@@ -424,13 +480,14 @@ pub fn cache(store: &Store, prices_from: i64, temperature_from: i64) -> Result<C
         wholesale: store.samples(keys::WHOLESALE_NL, 3600, prices_from, i64::MAX)?,
         price_drivers_past: drivers.into_iter().map(|(t, (w, s))| (t, w, s)).collect(),
         temperature_history: store.samples(keys::TEMPERATURE, 3600, temperature_from, i64::MAX)?,
+        full_charge: full_charge_state(store, now)?,
     })
 }
 
 /// [`cache`] of the history file at `path` (created with its folder when missing,
 /// so a new file gives an empty cache).
-pub fn cache_file(path: &str, prices_from: i64, temperature_from: i64) -> Result<Cache> {
-    cache(&open(path)?, prices_from, temperature_from)
+pub fn cache_file(path: &str, now: i64, prices_from: i64, temperature_from: i64) -> Result<Cache> {
+    cache(&open(path)?, now, prices_from, temperature_from)
 }
 
 /// Record a tick in the history file at `path` (created with its folder).
@@ -799,9 +856,13 @@ mod tests {
     #[test]
     fn the_cache_reads_back_what_was_recorded() {
         let mut s = Store::open_in_memory().unwrap();
-        assert_eq!(cache(&s, 0, 0).unwrap(), Cache::default(), "a new file is empty");
+        assert_eq!(
+            cache(&s, 0, 0, 0).unwrap(),
+            Cache::default(),
+            "a new file is empty"
+        );
         record(&mut s, &request(T0)).unwrap();
-        let all = cache(&s, 0, 0).unwrap();
+        let all = cache(&s, 0, 0, 0).unwrap();
         assert_eq!(
             all.wholesale,
             [(T0 - 100 * H, 0.3), (T0 - H, 0.1), (T0 + 10 * H, 0.12)]
@@ -816,7 +877,7 @@ mod tests {
             .unwrap();
         s.put_samples(keys::PRICE_DRIVER_SOLAR, H, &[(T0, 0.4)]).unwrap();
         // The prices and the temperature each from their own moment on.
-        let recent = cache(&s, T0 - H, T0 - 50 * H).unwrap();
+        let recent = cache(&s, 0, T0 - H, T0 - 50 * H).unwrap();
         assert_eq!(recent.wholesale, [(T0 - H, 0.1), (T0 + 10 * H, 0.12)]);
         assert_eq!(
             recent.price_drivers_past,
@@ -824,7 +885,7 @@ mod tests {
         );
         assert_eq!(recent.temperature_history, all.temperature_history);
         assert_eq!(
-            cache(&s, 0, T0 - H).unwrap().temperature_history,
+            cache(&s, 0, 0, T0 - H).unwrap().temperature_history,
             [(T0 - H, -1.25)]
         );
         let back: Cache = serde_json::from_str(&serde_json::to_string(&recent).unwrap()).unwrap();
@@ -843,7 +904,7 @@ mod tests {
         later.temperature_history = vec![(T0 - H, -0.5), (T0, 1.0), (T0 + H, f64::NAN)];
         record(&mut s, &later).unwrap();
         assert_eq!(
-            cache(&s, 0, 0).unwrap().temperature_history,
+            cache(&s, 0, 0, 0).unwrap().temperature_history,
             [(T0 - 50 * H, 4.5), (T0 - H, -0.5), (T0, 1.0)]
         );
     }
@@ -878,9 +939,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(back.plan_slots.len(), 1);
-        assert_eq!(cache_file(path, 0, 0).unwrap().wholesale.len(), 3);
+        assert_eq!(cache_file(path, 0, 0, 0).unwrap().wholesale.len(), 3);
         assert!(record_file("", &request(T0)).is_err());
-        assert!(cache_file("", 0, 0).is_err());
+        assert!(cache_file("", 0, 0, 0).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store with a SOC reading and a slot record per quarter hour from `T0` on.
+    fn soc_store(rows: &[(f64, &str)]) -> Store {
+        let mut s = Store::open_in_memory().unwrap();
+        for (i, (soc, mode)) in rows.iter().enumerate() {
+            let ts = T0 + i as i64 * SLOT_S;
+            series(&mut s, keys::SOC, "%", SeriesKind::Mean, SLOT_S, &[(ts, *soc)]).unwrap();
+            s.put_plan_slot(&PlanSlotRecord {
+                ts,
+                mode: Some((*mode).into()),
+                active: true,
+                followed: true,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn the_last_full_charge_comes_from_the_soc() {
+        let at = |i: i64| T0 + i * SLOT_S;
+        let state =
+            |rows: &[(f64, &str)]| full_charge_state(&soc_store(rows), at(rows.len() as i64)).unwrap();
+        assert_eq!(state(&[]), FullChargeState::default());
+        // 99 % is not full: the BMS is still absorbing.
+        assert_eq!(state(&[(99.0, "charge"), (98.0, "hold")]).last_full, None);
+        let s = state(&[
+            (99.0, "charge"),
+            (100.0, "charge"),
+            (100.0, "hold"),
+            (97.0, "discharge"),
+        ]);
+        assert_eq!(s.last_full, Some(at(2)));
+        // Out of reach of the lookback.
+        let old = soc_store(&[(100.0, "charge")]);
+        assert_eq!(full_charge_state(&old, T0 + 90 * 86_400).unwrap().last_full, None);
+    }
+
+    #[test]
+    fn an_attempt_that_never_gets_full_fails_after_three_hours() {
+        let at = |i: i64| T0 + i * SLOT_S;
+        let full_state = |rows: &[(f64, &str)], now: i64| full_charge_state(&soc_store(rows), now).unwrap();
+        let mut rows = vec![(99.0, "charge"); 11];
+        assert_eq!(full_state(&rows, at(11)).failed_at, None);
+        rows.push((99.0, "charge:pv_off"));
+        assert_eq!(full_state(&rows, at(12)).failed_at, Some(at(12)));
+        // A day later it may be tried again.
+        assert_eq!(full_state(&rows, at(12) + FULL_CHARGE_PAUSE_S).failed_at, None);
+        // Holding, or charging a battery with room, is no attempt.
+        assert_eq!(full_state(&[(99.0, "hold"); 20], at(20)).failed_at, None);
+        assert_eq!(full_state(&[(90.0, "charge"); 20], at(20)).failed_at, None);
+        // It got there after all.
+        rows.push((100.0, "charge"));
+        assert_eq!(full_state(&rows, at(13)).failed_at, None);
     }
 }

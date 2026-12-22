@@ -44,6 +44,101 @@ pub struct Problem<'a> {
     pub terminal_value_per_kwh: f64,
     /// SOC grid resolution (Wh).
     pub soc_step_wh: f64,
+    /// A full charge to fit in, if one is wanted.
+    pub full_charge: Option<FullCharge>,
+}
+
+/// A full charge the plan should fit in: the battery at its maximum SOC with a
+/// mode that keeps charging it, for `hold_h` hours on end, so that its BMS
+/// finishes absorption and corrects its SOC. Times are in hours from the start
+/// of the first slot; a `due_h` in the past is negative.
+///
+/// It is a preference, not a constraint. From `due_h` on, every slot without it
+/// costs a little, and more the longer it is overdue; a plan that ends without
+/// it pays [`MISSED_SHARE`] on top. So the plan picks the cheapest moment, and
+/// lets a price peak go first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FullCharge {
+    /// A full charge counts from here on.
+    pub from_h: f64,
+    pub due_h: f64,
+    pub hold_h: f64,
+}
+
+/// What a day late costs, as a share of the value of a full battery (usable
+/// energy × mean import price); this much more for each day it is overdue.
+const LATE_SHARE_PER_DAY: f64 = 0.1;
+/// What a plan that ends without the due full charge costs, as the same share.
+/// The losses of a full charge are well below it, a price peak well above.
+const MISSED_SHARE: f64 = 0.5;
+/// A mode keeps charging a full battery when it would put at least this share
+/// of the maximum charge power into one with room left.
+const ABSORB_SHARE: f64 = 0.1;
+
+/// Whether `mode` keeps the charge voltage on a full battery: it would charge
+/// if there were room. Holding at full does not, unless there is solar surplus.
+pub fn absorbs(
+    mode: &ModeDef,
+    load_w: f64,
+    pv_w: f64,
+    battery: &BatteryParams,
+    grid: &GridLimits,
+    dt_h: f64,
+) -> bool {
+    let empty = battery.min_soc * battery.capacity_wh;
+    let o = step(mode, load_w, pv_w, empty, battery, grid, dt_h);
+    battery.max_charge_w > 0.0 && o.battery_w > 0.0 && {
+        // A small battery fills within the slot: compare with what fits.
+        let room_w = (battery.max_soc - battery.min_soc) * battery.capacity_wh / (battery.charge_eff * dt_h);
+        o.battery_w >= ABSORB_SHARE * battery.max_charge_w.min(room_w)
+    }
+}
+
+/// [`FullCharge`] in slots and money, for one problem.
+struct FullChargeCost {
+    from: usize,
+    hold: usize,
+    /// Cost of each slot that ends without the full charge.
+    late: Vec<f64>,
+    missed: f64,
+}
+
+impl FullChargeCost {
+    /// `None` when the full charge is not due within the plan.
+    fn new(f: &FullCharge, p: &Problem<'_>) -> Option<Self> {
+        let n = p.slots.len();
+        if n == 0 || f.due_h > n as f64 * p.dt_h {
+            return None;
+        }
+        let b = p.battery;
+        let mean_price = p.slots.iter().map(|s| s.import_price.abs()).sum::<f64>() / n as f64;
+        let value = (b.max_soc - b.min_soc) * b.capacity_wh / 1000.0 * mean_price;
+        let late = (0..n)
+            .map(|t| {
+                let overdue_h = (t + 1) as f64 * p.dt_h - f.due_h;
+                if overdue_h <= 0.0 {
+                    return 0.0;
+                }
+                value * LATE_SHARE_PER_DAY * (1.0 + overdue_h / 24.0) * p.dt_h / 24.0
+            })
+            .collect();
+        Some(Self {
+            from: (f.from_h / p.dt_h).ceil().max(0.0) as usize,
+            hold: ((f.hold_h / p.dt_h).ceil() as usize).max(1),
+            late,
+            missed: value * MISSED_SHARE,
+        })
+    }
+}
+
+/// The value function while the full charge is still to be done.
+struct Pending {
+    cost: FullChargeCost,
+    /// Per slot and SOC level.
+    value: Vec<Vec<f64>>,
+    /// Per slot: a full battery that has absorbed for this many slots on end. The
+    /// first entry equals the top SOC level of `value`.
+    run: Vec<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +155,8 @@ pub struct Plan {
     pub slots: Vec<PlanSlot>,
     /// Total cost including wear, excluding the terminal credit.
     pub cost: f64,
+    /// The slot in which the wanted full charge is complete, if the plan has one.
+    pub full_charge: Option<usize>,
 }
 
 /// Cost of one slot: grid import at the import price, export credited at the
@@ -106,6 +203,9 @@ pub fn terminal_value(slots: &[SlotInput], battery: &BatteryParams) -> f64 {
 
 /// Penalty per Wh below the reserve: large enough to dominate any price.
 const RESERVE_PENALTY_PER_WH: f64 = 10.0;
+
+/// A battery this close to its maximum SOC is full (Wh).
+const FULL_EPS_WH: f64 = 1e-6;
 
 /// Scores closer than this count as equal.
 const TIE_EPS: f64 = 1e-9;
@@ -168,19 +268,84 @@ pub fn optimize(p: &Problem<'_>) -> Plan {
                 .fold(f64::INFINITY, f64::min);
         }
     }
+    let pending = p
+        .full_charge
+        .as_ref()
+        .and_then(|f| FullChargeCost::new(f, p))
+        .map(|cost| {
+            let hold = cost.hold;
+            let mut open: Vec<Vec<f64>> = vec![vec![0.0; n]; t_len + 1];
+            for (v, done) in open[t_len].iter_mut().zip(&value[t_len]) {
+                *v = done + cost.missed;
+            }
+            let mut run = vec![vec![open[t_len][n - 1]; hold]; t_len + 1];
+            for t in (0..t_len).rev() {
+                let inp = &p.slots[t];
+                // The best score from `soc` after `k` absorbing slots at full.
+                let best = |soc: f64, k: usize, next: &[f64], next_run: &[f64]| {
+                    p.modes
+                        .iter()
+                        .map(|mode| {
+                            let o = step(mode, inp.load_w, inp.pv_w, soc, b, p.grid, p.dt_h);
+                            let c =
+                                inp.cost(&o, p.dt_h, b.wear_cost_per_kwh) + reserve_penalty(inp, o.soc_wh);
+                            let on = t >= cost.from
+                                && soc >= hi - FULL_EPS_WH
+                                && o.soc_wh >= hi - FULL_EPS_WH
+                                && absorbs(mode, inp.load_w, inp.pv_w, b, p.grid, p.dt_h);
+                            c + match on {
+                                true if k + 1 >= hold => value[t + 1][n - 1],
+                                true => cost.late[t] + next_run[k + 1],
+                                false => cost.late[t] + interp(next, o.soc_wh),
+                            }
+                        })
+                        .fold(f64::INFINITY, f64::min)
+                };
+                let (next, next_run) = (&open[t + 1], &run[t + 1]);
+                let cur: Vec<f64> = (0..n).map(|i| best(level(i), 0, next, next_run)).collect();
+                let mut cur_run = vec![cur[n - 1]];
+                cur_run.extend((1..hold).map(|k| best(hi, k, next, next_run)));
+                open[t] = cur;
+                run[t] = cur_run;
+            }
+            Pending {
+                cost,
+                value: open,
+                run,
+            }
+        });
     // Forward pass from the actual (continuous) SOC, choosing the best mode
     // against the value function at each step.
     let mut soc = p.soc0_wh.clamp(lo, hi);
     let mut slots = Vec::with_capacity(t_len);
     let mut total = 0.0;
+    // The full charge still to do, the absorbing slots at full so far, and where it was done.
+    let mut todo = pending.as_ref();
+    let mut held = 0;
+    let mut full_charge = None;
     for t in 0..t_len {
         let inp = &p.slots[t];
+        // Whether a mode's slot counts towards the full charge.
+        let counts = |mode: &ModeDef, load_w: f64, soc_end: f64| {
+            todo.is_some_and(|f| t >= f.cost.from)
+                && soc >= hi - FULL_EPS_WH
+                && soc_end >= hi - FULL_EPS_WH
+                && absorbs(mode, load_w, inp.pv_w, b, p.grid, p.dt_h)
+        };
+        let after = |mode: &ModeDef, load_w: f64, soc_end: f64| match todo {
+            None => interp(&value[t + 1], soc_end),
+            Some(f) if counts(mode, load_w, soc_end) => match held + 1 {
+                k if k >= f.cost.hold => value[t + 1][n - 1],
+                k => f.cost.late[t] + f.run[t + 1][k],
+            },
+            Some(f) => f.cost.late[t] + interp(&f.value[t + 1], soc_end),
+        };
         let mut best: Option<(f64, usize, crate::SlotOutcome, f64)> = None;
         let score_at = |mode: &ModeDef, load_w: f64| {
             let o = step(mode, load_w, inp.pv_w, soc, b, p.grid, p.dt_h);
             let c = inp.cost(&o, p.dt_h, b.wear_cost_per_kwh);
             (
-                c + reserve_penalty(inp, o.soc_wh) + interp(&value[t + 1], o.soc_wh),
+                c + reserve_penalty(inp, o.soc_wh) + after(mode, load_w, o.soc_wh),
                 o,
                 c,
             )
@@ -209,6 +374,14 @@ pub fn optimize(p: &Problem<'_>) -> Plan {
         }
         let (_, m, o, c) = best.expect("at least one mode");
         total += c;
+        held = match counts(&p.modes[m], inp.load_w, o.soc_wh) {
+            true => held + 1,
+            false => 0,
+        };
+        if todo.is_some_and(|f| held >= f.cost.hold) {
+            full_charge = Some(t);
+            todo = None;
+        }
         soc = o.soc_wh;
         slots.push(PlanSlot {
             mode: m,
@@ -218,7 +391,11 @@ pub fn optimize(p: &Problem<'_>) -> Plan {
             cost: c,
         });
     }
-    Plan { slots, cost: total }
+    Plan {
+        slots,
+        cost: total,
+        full_charge,
+    }
 }
 
 #[cfg(test)]
@@ -276,7 +453,197 @@ mod tests {
             soc0_wh: soc0,
             terminal_value_per_kwh: terminal,
             soc_step_wh: 100.0,
+            full_charge: None,
         })
+    }
+
+    /// Quarter-hour slots with a full charge wanted; the plan and its modes.
+    fn solve_full(slots: &[SlotInput], soc0: f64, full: FullCharge) -> Plan {
+        let (b, m) = (bat(0.02), modes());
+        optimize(&Problem {
+            slots,
+            dt_h: 0.25,
+            modes: &m,
+            battery: &b,
+            grid: &GRID,
+            soc0_wh: soc0,
+            terminal_value_per_kwh: terminal_value(slots, &b),
+            soc_step_wh: 100.0,
+            full_charge: Some(full),
+        })
+    }
+    fn hours(n: usize, price: f64) -> Vec<SlotInput> {
+        vec![slot(300.0, 0.0, price); n * 4]
+    }
+    const DUE_NOW: FullCharge = FullCharge {
+        from_h: 0.0,
+        due_h: 0.0,
+        hold_h: 1.0,
+    };
+
+    #[test]
+    fn a_due_full_charge_is_planned_and_held() {
+        // A flat price gives no reason to charge at all.
+        let s = hours(24, 0.30);
+        assert!(solve(&s, 5000.0, 0.02, 0.2).slots.iter().all(|x| x.mode != 0));
+        let plan = solve_full(&s, 5000.0, DUE_NOW);
+        let end = plan.full_charge.expect("a full charge in the plan");
+        for x in &plan.slots[end - 3..=end] {
+            assert_eq!(x.mode, 0, "charging goes on for an hour at full");
+            assert!((x.soc_wh - 10_000.0).abs() < 1e-6);
+        }
+        assert!(
+            plan.slots[end + 1..].iter().all(|x| x.mode != 0),
+            "and then stops"
+        );
+    }
+
+    #[test]
+    fn a_full_charge_takes_the_cheap_hours() {
+        let mut s = hours(6, 0.30);
+        s.extend(hours(6, 0.20));
+        s.extend(hours(6, 0.30));
+        let plan = solve_full(&s, 5000.0, DUE_NOW);
+        let end = plan.full_charge.unwrap();
+        assert!((24..48).contains(&end), "{end}");
+        assert!(plan.slots[..24].iter().all(|x| x.mode != 0));
+    }
+
+    #[test]
+    fn a_price_peak_goes_before_the_full_charge() {
+        // Two hours at full power don't empty the battery: every minute counts.
+        let mut s = hours(2, 1.50);
+        s.extend(hours(12, 0.30));
+        let plan = solve_full(&s, 9900.0, DUE_NOW);
+        assert_eq!(plan.slots[0].mode, 3, "discharge in the peak");
+        assert!(plan.full_charge.unwrap() >= 8);
+    }
+
+    #[test]
+    fn a_full_charge_waits_until_it_counts() {
+        let s = hours(24, 0.30);
+        let from = |from_h| {
+            solve_full(&s, 9900.0, FullCharge { from_h, ..DUE_NOW })
+                .full_charge
+                .unwrap()
+        };
+        assert_eq!(from(0.0), 4, "one slot to fill, four to hold");
+        assert!(from(10.0) >= 43);
+        // Not due within the plan: as if it was not asked for.
+        let later = FullCharge {
+            from_h: 0.0,
+            due_h: 24.1,
+            hold_h: 1.0,
+        };
+        let plan = solve_full(&s, 5000.0, later);
+        assert_eq!(plan.full_charge, None);
+        assert!(plan.slots.iter().all(|x| x.mode != 0));
+    }
+
+    #[test]
+    fn solar_surplus_can_do_the_full_charge() {
+        // Without a charge mode only the sun can fill the battery and hold it there.
+        let mut s = hours(4, 0.30);
+        s.extend(vec![slot(300.0, 3000.0, 0.30); 24]);
+        let (b, m) = (bat(0.02), modes());
+        let solve = |slots: &[SlotInput]| {
+            optimize(&Problem {
+                slots,
+                dt_h: 0.25,
+                modes: &m[1..3],
+                battery: &b,
+                grid: &GRID,
+                soc0_wh: 8000.0,
+                terminal_value_per_kwh: 0.2,
+                soc_step_wh: 100.0,
+                full_charge: Some(DUE_NOW),
+            })
+        };
+        assert!(solve(&s).full_charge.is_some_and(|t| t > 16));
+        // It never gets full: still a plan, with finite costs.
+        let dark = solve(&s[..16]);
+        assert_eq!(dark.full_charge, None);
+        assert!(dark.cost.is_finite());
+        assert!(solve(&[]).slots.is_empty());
+    }
+
+    #[test]
+    fn free_or_negative_prices_keep_the_plan_finite() {
+        for price in [0.0, -0.10] {
+            let plan = solve_full(&hours(12, price), 5000.0, DUE_NOW);
+            assert!(plan.cost.is_finite());
+            assert_eq!(plan.slots.len(), 48);
+        }
+    }
+
+    /// A BMS that shows 99 % until it has absorbed for `absorb` quarter hours on end, on a
+    /// plan made again every quarter hour. Returns when it showed 100 %, and the modes.
+    fn follow_until_full(
+        price: &dyn Fn(usize) -> f64,
+        due_h: f64,
+        absorb: usize,
+    ) -> (Option<usize>, Vec<usize>) {
+        let (b, m) = (bat(0.02), modes());
+        let (mut soc, mut held, mut taken) = (6000.0_f64, 0, vec![]);
+        for t in 0..4 * 72 {
+            let slots: Vec<SlotInput> = (t..t + 4 * 48).map(|i| slot(400.0, 0.0, price(i))).collect();
+            let at_h = t as f64 / 4.0;
+            let plan = optimize(&Problem {
+                slots: &slots,
+                dt_h: 0.25,
+                modes: &m,
+                battery: &b,
+                grid: &GRID,
+                soc0_wh: soc.min(9900.0),
+                terminal_value_per_kwh: terminal_value(&slots, &b),
+                soc_step_wh: 100.0,
+                full_charge: Some(FullCharge {
+                    from_h: due_h - 24.0 - at_h,
+                    due_h: due_h - at_h,
+                    hold_h: 1.0,
+                }),
+            });
+            let mode = plan.slots[0].mode;
+            taken.push(mode);
+            soc = step(&m[mode], 400.0, 0.0, soc, &b, &GRID, 0.25).soc_wh;
+            held = if mode == 0 && soc >= 9999.0 { held + 1 } else { 0 };
+            if held >= absorb {
+                return (Some(t), taken);
+            }
+        }
+        (None, taken)
+    }
+
+    #[test]
+    fn charging_goes_on_until_the_bms_shows_full() {
+        // Cheap from 1 to 5, a peak from 17 to 21; starting at midnight.
+        let price = |i: usize| match (i / 4) % 24 {
+            1..5 => 0.20,
+            17..21 => 0.40,
+            _ => 0.28,
+        };
+        for due_h in [-48.0, 12.0] {
+            for absorb in [2, 8] {
+                let (full, modes) = follow_until_full(&price, due_h, absorb);
+                let full =
+                    full.unwrap_or_else(|| panic!("never full: due {due_h}, absorb {absorb}: {modes:?}"));
+                assert!(
+                    full as f64 / 4.0 <= due_h.max(0.0) + 30.0,
+                    "due {due_h}, absorb {absorb}: {full}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_charging_mode_absorbs() {
+        let (b, m) = (bat(0.0), modes());
+        let a = |i: usize, pv: f64| absorbs(&m[i], 300.0, pv, &b, &GRID, 0.25);
+        assert!(a(0, 0.0));
+        assert!(!a(1, 0.0) && !a(2, 0.0) && !a(3, 0.0));
+        assert!(a(1, 2000.0) && a(2, 2000.0));
+        // A setpoint below the house load leaves nothing for the battery.
+        assert!(!absorbs(&m[0], 4000.0, 0.0, &b, &GRID, 0.25));
     }
 
     #[test]
@@ -381,6 +748,7 @@ mod tests {
                 soc0_wh: 9000.0,
                 terminal_value_per_kwh: 0.0,
                 soc_step_wh: 100.0,
+                full_charge: None,
             })
         };
         let free = solve_with(17_000.0);
@@ -451,6 +819,7 @@ mod tests {
                 soc0_wh: 10_000.0,
                 terminal_value_per_kwh: 0.0,
                 soc_step_wh: 100.0,
+                full_charge: None,
             })
         };
         let negative = plan(-0.05);
@@ -519,6 +888,7 @@ mod tests {
             soc0_wh: 1000.0,
             terminal_value_per_kwh: 0.0,
             soc_step_wh: 100.0,
+            full_charge: None,
         });
         assert!(plan.slots.iter().all(|x| x.mode == 1), "{plan:?}");
     }
@@ -542,6 +912,7 @@ mod tests {
             soc0_wh: 5000.0,
             terminal_value_per_kwh: 0.0,
             soc_step_wh: 100.0,
+            full_charge: None,
         });
         assert!(plan.slots.iter().all(|x| x.mode == 0));
     }
@@ -597,6 +968,7 @@ mod tests {
             soc0_wh: 5000.0,
             terminal_value_per_kwh: 0.0,
             soc_step_wh: 100.0,
+            full_charge: None,
         });
         // 1 kW for one hour in four quarters at 0.40/kWh.
         assert!((p.cost - 0.40).abs() < 1e-9, "{}", p.cost);

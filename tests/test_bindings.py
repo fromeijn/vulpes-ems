@@ -470,6 +470,11 @@ def test_plan_ha_offline():
     assert all(":" not in s["mode"] and isinstance(s["pv_off"], bool) for s in plan["slots"])
     for key in ("pv_kwh_today", "pv_kwh_today_remaining", "pv_kwh_tomorrow", "pv_kwh_day_after"):
         assert key in plan["summary"], key
+    # Regular full charges: planned when the history says when the last one was.
+    assert plan["full_charge"] is None
+    full = {**request, "cfg": {**request["cfg"], "full_charge_days": 7}, "full_charge": {"last_full": None, "failed_at": None}}
+    full = json.loads(vulpes_ems.plan_ha(json.dumps(full)))["full_charge"]
+    assert full["due"] == NOW and full["planned_end"] > NOW
     with pytest.raises(ValueError, match="battery SOC from sensor.soc is unavailable"):
         vulpes_ems.plan_ha(json.dumps({**request, "soc_state": "unavailable"}))
     with pytest.raises(ValueError, match="planning failed"):
@@ -541,9 +546,15 @@ def test_record_and_export_history(tmp_path):
         "wholesale": [[hour - 3600, 0.1]],
         "price_drivers_past": [[hour - 7200, 0.5, None], [hour - 3600, 0.6, 0.2]],
         "temperature_history": [[hour - 7200, 14.5], [hour - 3600, 15.0]],
+        "full_charge": {"last_full": None, "failed_at": None},
     }
     empty = json.loads(vulpes_ems.history_cache(str(tmp_path / "new" / "vulpes.db"), json.dumps({"now": NOW})))
-    assert empty == {"wholesale": [], "price_drivers_past": [], "temperature_history": []}
+    assert empty == {
+        "wholesale": [],
+        "price_drivers_past": [],
+        "temperature_history": [],
+        "full_charge": {"last_full": None, "failed_at": None},
+    }
     with pytest.raises(ValueError, match="history"):
         vulpes_ems.history_cache("", json.dumps({"now": NOW}))
     redacted = ha("redact_settings", cfg=request["cfg"])

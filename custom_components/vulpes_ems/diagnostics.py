@@ -37,6 +37,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: VulpesC
             "inputs": plan.get("inputs"),
             "price_forecast": plan.get("price_forecast"),
             "load_temperature": plan.get("load_temperature"),
+            "full_charge": plan.get("full_charge"),
             "warnings": plan.get("warnings"),
         },
         "control": {"active": c.active, "last_command": c.last_command, "last_error": c.last_error},

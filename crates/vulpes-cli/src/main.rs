@@ -276,6 +276,10 @@ enum Cmd {
         /// Day-ahead weather sources with `shortwave_radiation` at the solar reference points.
         #[arg(long, value_delimiter = ',')]
         price_solar: Vec<String>,
+        /// Also replay the optimizer with a full charge at least every so many days, and
+        /// print what it costs per year.
+        #[arg(long, value_parser = parse_days)]
+        full_charge_days: Option<f64>,
     },
     /// Backfill ENTSO-E day-ahead prices and wind/solar/load forecasts for a zone.
     /// Token: ENTSOE_TOKEN or local/entsoe.token.
@@ -290,6 +294,14 @@ enum Cmd {
     },
     /// Show what the store contains.
     Stats,
+}
+
+/// A number of days above 0.
+fn parse_days(s: &str) -> std::result::Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .ok_or_else(|| format!("'{s}' is not a number of days above 0"))
 }
 
 fn main() -> Result<()> {
@@ -485,6 +497,7 @@ fn main() -> Result<()> {
             export,
             price_wind,
             price_solar,
+            full_charge_days,
         } => replay::run(
             &store,
             &replay::ReplayArgs {
@@ -502,6 +515,7 @@ fn main() -> Result<()> {
                 export_override: export.as_deref().map(parse_export).transpose()?,
                 price_wind: &price_wind,
                 price_solar: &price_solar,
+                full_charge_days,
             },
         ),
         Cmd::BackfillEntsoe { zone, from, to } => entsoe::backfill(&mut store, &zone, from, to),

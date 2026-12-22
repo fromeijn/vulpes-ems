@@ -147,6 +147,7 @@ pub fn record_ha(path: &str, req: &Value) -> Result<Value> {
         "newest_energy_ts": resp.newest_energy_ts,
         "energy_until": resp.newest_energy_ts.map(|t| t + 3600),
         "forecasts_written": resp.forecasts_written,
+        "full_charge": resp.full_charge,
         "warnings": resp.warnings,
     }))
 }
@@ -170,12 +171,13 @@ pub fn export_ha(path: &str, req: &Value) -> Result<Value> {
 /// "price_drivers_past": [[hour, wind, solar]...], "temperature_history":
 /// [[hour, °C]...]}`, the prices within the wholesale window at `now` and the
 /// temperature within its own, so a restart only fetches the hours after them.
+/// `full_charge` says when the battery was last full; it goes into the plan request.
 /// `req` holds `now`.
 pub fn cache_ha(path: &str, req: &Value) -> Result<Value> {
     let now = req_num(req, "now")?;
     let (_, _, prices_from) = crate::request::wholesale_window(now)?;
     let (_, _, temperature_from) = crate::request::temperature_window(now)?;
-    let cache = engine::cache_file(path, prices_from, temperature_from)
+    let cache = engine::cache_file(path, now as i64, prices_from, temperature_from)
         .map_err(|e| Error::Message(format!("history: {e}")))?;
     Ok(serde_json::to_value(cache)?)
 }
@@ -202,6 +204,7 @@ pub fn review_ha(path: &str, req: &Value) -> Result<Value> {
         "has_solar": nonempty(CONF_SOLAR_ENERGY),
         "has_battery": nonempty(CONF_BATTERY_CHARGE) && nonempty(CONF_BATTERY_DISCHARGE),
         "has_pv": planes,
+        "full_charge_days": crate::settings::full_charge_days(cfg),
     });
     let raw = vulpes_engine::review::review_json(path, &request.to_string())
         .map_err(|e| Error::Message(format!("review: {e}")))?;
@@ -444,7 +447,8 @@ mod tests {
             cache,
             json!({"wholesale": [[T0 - 3600, 0.1]],
                    "price_drivers_past": [[T0 - 7200, 0.5, null], [T0 - 3600, 0.6, 0.2]],
-                   "temperature_history": [[T0 - 7200, 4.5], [T0 - 3600, 4.0]]})
+                   "temperature_history": [[T0 - 7200, 4.5], [T0 - 3600, 4.0]],
+                   "full_charge": {"last_full": null, "failed_at": null}})
         );
         // The temperature window is shorter than the wholesale window.
         let days = crate::request::TEMPERATURE_HISTORY_DAYS + 1;
@@ -454,7 +458,8 @@ mod tests {
         let later = cache_ha(path, &json!({"now": T0 + 100 * 86_400})).unwrap();
         assert_eq!(
             later,
-            json!({"wholesale": [], "price_drivers_past": [], "temperature_history": []})
+            json!({"wholesale": [], "price_drivers_past": [], "temperature_history": [],
+                "full_charge": {"last_full": null, "failed_at": null}})
         );
         assert!(cache_ha(path, &json!({})).is_err());
         assert!(

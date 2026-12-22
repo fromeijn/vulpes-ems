@@ -11,7 +11,7 @@ use std::path::Path;
 use vulpes_core::{BatteryParams, GridLimits, ModeDef, Store};
 use vulpes_load::temperature::{self, Correction};
 use vulpes_load::{Country, ProfileForecaster, ProfileOptions};
-use vulpes_opt::{Problem, SlotInput, optimize, step, terminal_value};
+use vulpes_opt::{FullCharge, Problem, SlotInput, absorbs, optimize, step, terminal_value};
 use vulpes_price::LinearTariff;
 use vulpes_price::wholesale::{self, Drivers, WholesaleForecaster};
 
@@ -89,6 +89,8 @@ pub(crate) struct ReplayArgs<'a> {
     /// the optimizer is also replayed with the wind/solar price regression.
     pub price_wind: &'a [String],
     pub price_solar: &'a [String],
+    /// Also replay the optimizer with a full charge at least every so many days.
+    pub full_charge_days: Option<f64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -140,6 +142,8 @@ enum Strategy {
     LoadLevel,
     /// The optimizer with the load profile corrected for temperature.
     LoadTemperature,
+    /// The optimizer that also fits in a full charge every `full_charge_days`.
+    FullCharge,
 }
 
 /// Every strategy, in the order of the report.
@@ -166,6 +170,7 @@ impl Strategy {
             Strategy::PriceRegression => "optimizer, price regression",
             Strategy::LoadLevel => "optimizer, load level",
             Strategy::LoadTemperature => "optimizer, load temperature",
+            Strategy::FullCharge => "optimizer, full charges",
         }
     }
 
@@ -182,7 +187,8 @@ impl Strategy {
             | Strategy::Optimizer
             | Strategy::PriceRegression
             | Strategy::LoadLevel
-            | Strategy::LoadTemperature => None,
+            | Strategy::LoadTemperature
+            | Strategy::FullCharge => None,
         }
     }
 }
@@ -222,6 +228,8 @@ struct ReplayData {
     price_drivers: Vec<Drivers>,
     /// Temperature for the load forecast's temperature correction; `None` without it.
     temperature: Option<Temperature>,
+    /// Days between full charges for [`Strategy::FullCharge`].
+    full_charge_days: Option<f64>,
 }
 
 /// Hourly air temperature at the house (°C).
@@ -264,6 +272,9 @@ struct Report {
     daily: Vec<Vec<f64>>,
     /// Local days with only some of their hours replayed; not in `daily`.
     partial_days: usize,
+    /// Per strategy, the hours at which a full charge was complete: a full battery in a
+    /// mode that kept charging it for the hour. Consecutive hours count once.
+    full_charges: Vec<Vec<i64>>,
 }
 
 impl Report {
@@ -325,6 +336,17 @@ fn yearly_saving(daily: &[f64], block: usize, draws: usize) -> Option<(f64, f64,
         at(0.05),
         at(0.95),
     ))
+}
+
+/// The longest time without a full charge between `start` and `end` (days).
+fn longest_gap_days(times: &[i64], start: i64, end: i64) -> f64 {
+    let mut prev = start;
+    let mut longest = 0;
+    for &t in times.iter().chain([&end]) {
+        longest = longest.max(t - prev);
+        prev = t;
+    }
+    longest as f64 / 86_400.0
 }
 
 /// Local midnight starting date `d`.
@@ -477,7 +499,7 @@ fn simulate(
     let mut soc = vec![0.5 * b.capacity_wh; strategies.len()];
     // The actual values of the horizon are only needed by the strategies that see them.
     let foresight = strategies.iter().any(|s| s.foresight().is_some());
-    let plan_mode = |s: &[SlotInput], soc: f64| {
+    let plan_full = |s: &[SlotInput], soc: f64, full_charge: Option<FullCharge>| {
         optimize(&Problem {
             slots: s,
             dt_h: 1.0,
@@ -487,10 +509,19 @@ fn simulate(
             soc0_wh: soc,
             terminal_value_per_kwh: terminal_value(s, b),
             soc_step_wh: 100.0,
+            full_charge,
         })
         .slots[0]
             .mode
     };
+    let plan_mode = |s: &[SlotInput], soc: f64| plan_full(s, soc, None);
+    if strategies.contains(&Strategy::FullCharge) && data.full_charge_days.is_none() {
+        bail!("full charges need a number of days between them");
+    }
+    let full_wh = b.max_soc * b.capacity_wh;
+    // The last hour of each full charge; the first is due an interval after the start.
+    let mut full_charges: Vec<Vec<i64>> = vec![Vec::new(); strategies.len()];
+    let mut last_full = vec![start; strategies.len()];
 
     let regression = strategies.contains(&Strategy::PriceRegression);
     if regression && data.price_drivers.is_empty() {
@@ -626,7 +657,8 @@ fn simulate(
         let choice: Vec<usize> = strategies
             .iter()
             .zip(&soc)
-            .map(|(s, &soc)| match *s {
+            .zip(&last_full)
+            .map(|((s, &soc), &last_full)| match *s {
                 Strategy::SelfConsume => net_zero,
                 Strategy::Rules => match (rules, &site.rules) {
                     (Some(idx), Some(r)) => rule_choice(r, idx, imp, soc / b.capacity_wh),
@@ -645,6 +677,16 @@ fn simulate(
                 Strategy::LoadLevel => plan_mode(&fc_level, soc),
                 Strategy::LoadTemperature if temperature.is_some() => plan_mode(&fc_temp, soc),
                 Strategy::LoadTemperature => plan_mode(&fc, soc),
+                Strategy::FullCharge => {
+                    let due_h =
+                        data.full_charge_days.unwrap_or_default() * 24.0 - (t - last_full) as f64 / 3600.0;
+                    let full = FullCharge {
+                        from_h: due_h - 24.0,
+                        due_h,
+                        hold_h: 1.0,
+                    };
+                    plan_full(&fc, soc, Some(full))
+                }
                 Strategy::Optimizer | Strategy::Oracle(_) | Strategy::Perfect => plan_mode(&fc, soc),
             })
             .collect();
@@ -655,6 +697,15 @@ fn simulate(
         *day_hours += 1;
         for (k, &m) in choice.iter().enumerate() {
             let o = step(&site.modes[m], l_act, pv_act, soc[k], b, &site.grid, 1.0);
+            let full = soc[k] >= full_wh - 1e-6 && o.soc_wh >= full_wh - 1e-6;
+            if full && absorbs(&site.modes[m], l_act, pv_act, b, &site.grid, 1.0) {
+                if last_full[k] != t || full_charges[k].is_empty() {
+                    full_charges[k].push(t);
+                } else if let Some(x) = full_charges[k].last_mut() {
+                    *x = t;
+                }
+                last_full[k] = t + 3600;
+            }
             soc[k] = o.soc_wh;
             let before = tallies[k].cost;
             tallies[k].settle(o.grid_w, o.battery_w, imp, exp, b.wear_cost_per_kwh);
@@ -683,6 +734,7 @@ fn simulate(
         tallies,
         partial_days: days.len() - daily.len(),
         daily,
+        full_charges,
     })
 }
 
@@ -752,6 +804,7 @@ pub(crate) fn run(store: &Store, args: &ReplayArgs<'_>) -> Result<()> {
         pv_fc,
         price_drivers,
         temperature,
+        full_charge_days: args.full_charge_days,
     };
     let mut strategies = ALL.to_vec();
     if !data.price_drivers.is_empty() {
@@ -760,6 +813,9 @@ pub(crate) fn run(store: &Store, args: &ReplayArgs<'_>) -> Result<()> {
     strategies.push(Strategy::LoadLevel);
     if data.temperature.is_some() {
         strategies.push(Strategy::LoadTemperature);
+    }
+    if data.full_charge_days.is_some() {
+        strategies.push(Strategy::FullCharge);
     }
     let report = simulate(&site, &data, tz, start, end, args.horizon_h, &strategies)?;
     let Report {
@@ -850,6 +906,21 @@ pub(crate) fn run(store: &Store, args: &ReplayArgs<'_>) -> Result<()> {
         if let Some((est, lo, hi)) = yearly_saving(&saving, 7, 2000) {
             println!(
                 "\nThe load forecast {what} saves per year against the profile: {est:.2} ({lo:.2} to {hi:.2})"
+            );
+        }
+    }
+    if let Some(days) = args.full_charge_days {
+        let cost = report.daily_saving(Strategy::FullCharge, Strategy::Optimizer)?;
+        if let Some((est, lo, hi)) = yearly_saving(&cost, 7, 2000) {
+            println!("\nA full charge every {days} days costs per year: {est:.2} ({lo:.2} to {hi:.2})");
+        }
+        for s in [Strategy::Optimizer, Strategy::FullCharge] {
+            let times = &report.full_charges[report.index(s)?];
+            println!(
+                "  {:28} {:4} full charges, at most {:.1} days apart",
+                s.name(),
+                times.len(),
+                longest_gap_days(times, start, end)
             );
         }
     }
@@ -1019,6 +1090,7 @@ mod tests {
             pv_fc: vec![hours.iter().map(|&h| (h, 0.0)).collect(); 4],
             price_drivers: Vec::new(),
             temperature: None,
+            full_charge_days: None,
         }
     }
 
@@ -1516,6 +1588,7 @@ mod tests {
             short_hours: 0,
             tallies: Vec::new(),
             daily: vec![vec![cost]; days],
+            full_charges: vec![],
             partial_days: 0,
         };
         let (est, lo, hi) = horizon_saving(&report(1.0, 30), &report(0.9, 30)).unwrap();
@@ -1577,6 +1650,7 @@ mod tests {
             pv_fc: Vec::new(),
             price_drivers: Vec::new(),
             temperature: None,
+            full_charge_days: None,
         };
         let err = simulate(&site, &empty, TZ, start, start + 86_400, 36, &ALL)
             .err()
@@ -1796,5 +1870,32 @@ mod tests {
             "lead not loaded"
         );
         assert_eq!(driver_forecast(&[], h - 3600, h), (None, None));
+    }
+
+    #[test]
+    fn full_charges_come_in_time_and_cost_little() {
+        // A flat price: the plain optimizer has no reason to fill the battery.
+        let mut d = data(16);
+        d.price.values_mut().for_each(|p| *p = 0.20);
+        d.full_charge_days = Some(5.0);
+        let (from, to) = (midnight(TZ, day(1)).unwrap(), midnight(TZ, day(13)).unwrap());
+        let both = [Strategy::Optimizer, Strategy::FullCharge];
+        let run = |d: &ReplayData, s: &[Strategy]| simulate(&site(false), d, TZ, from, to, 48, s);
+        let r = run(&d, &both).unwrap();
+        assert!(r.full_charges[0].is_empty());
+        assert!(r.full_charges[1].len() >= 2, "{:?}", r.full_charges[1]);
+        assert!(longest_gap_days(&r.full_charges[1], from, to) <= 6.0);
+        let extra = tally(&r, Strategy::FullCharge).cost - tally(&r, Strategy::Optimizer).cost;
+        assert!(extra > 0.0 && extra < 6.0, "{extra}");
+        d.full_charge_days = None;
+        assert!(run(&d, &both).is_err());
+    }
+
+    #[test]
+    fn the_longest_gap_includes_both_ends() {
+        let day = 86_400;
+        assert_eq!(longest_gap_days(&[], 0, 3 * day), 3.0);
+        assert_eq!(longest_gap_days(&[4 * day, 5 * day], 0, 7 * day), 4.0);
+        assert_eq!(longest_gap_days(&[day], 0, 7 * day), 6.0);
     }
 }

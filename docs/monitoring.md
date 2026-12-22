@@ -85,6 +85,8 @@ The Status sensor is the worst state of these checks (`not_enough_data` counts a
 | `history` | recording or the review failed | – |
 | `load_forecast`, `solar_forecast` | day-ahead RMSE over 7 days worse than persistence | – |
 | `soc_tracking` | above 5 points per hour over 7 days | – |
+| `soc_jump` | in the last 7 days the SOC reading changed within a quarter hour by at least 10 points more than the battery can charge or discharge (or fell by 10 while it was held): its BMS corrected a reading that had drifted | – |
+| `full_charge` (with "Full charge at least every" set) | 3 hours of charging above 98 % within a day did not bring the sensor to 100 %, or the last full charge is more than 2 days late | – |
 | `coverage` | PV planes without solar energy statistics (no load, no savings), or no battery charge/discharge statistics (no savings) | – |
 
 After a start, the first plan runs once Home Assistant has started. Until it is done, for at most 30 minutes, the checks of what it fetches, records or sends (`plan`, `energy_data`, `weather`, `wholesale`, `price_drivers`, `control`) are ok with the detail "waiting for the first plan".

@@ -8,7 +8,7 @@ use crate::inputs::{
     total_power,
 };
 use crate::modes::{engine_modes, split_mode};
-use crate::settings::{BillingInterval, CONF_SOC_ENTITY, billing_interval};
+use crate::settings::{BillingInterval, CONF_SOC_ENTITY, billing_interval, full_charge_days};
 use crate::solar_form::{CONF_PLANES, CONF_POWER_ENTITY, engine_planes};
 use crate::time::zone;
 use crate::{Error, Result};
@@ -86,6 +86,8 @@ pub fn stats_start(now: f64) -> i64 {
 /// (see [`weather_fetch`]); without it the engine fetches the forecast itself.
 /// `temperature_history` is the hourly temperature at the house (see
 /// [`temperature_fetch`]); without it the load forecast is the plain profile.
+/// `full_charge` is what the history file last said about full charges (see
+/// [`full_charge`]); without it none is planned.
 ///
 /// Returns the engine's plan with each slot's mode split into the Vulpes
 /// mode and its `pv_off` / `no_export` flags, the same for `summary.mode_now`,
@@ -122,6 +124,9 @@ pub fn plan_ha(req: &Value) -> Result<Value> {
     if !temperature.is_empty() {
         request["temperature_history"] = json!(temperature);
     }
+    if let Some(f) = full_charge(cfg, req, now as i64, soc_pct) {
+        request["full_charge"] = f;
+    }
     let drivers = price_drivers(req);
     let driver_hours = drivers
         .as_ref()
@@ -144,6 +149,35 @@ pub fn plan_ha(req: &Value) -> Result<Value> {
     });
     plan["planned_at"] = json!(now as i64);
     Ok(plan)
+}
+
+/// The engine's `full_charge`: the next one is due the set number of days after the
+/// last, and counts from a day before that, so a cheap moment just before is used too.
+/// `None` when the setting is off, or while the history file has not been read (an
+/// unknown last full charge must not start one).
+///
+/// The plan is made again every quarter hour from the measured SOC. So while the BMS
+/// still shows 99 % the full charge stays wanted, and charging goes on until it shows
+/// 100 %. A battery that never does is left alone for a day after an attempt
+/// (`vulpes_engine::history::full_charge_state`).
+fn full_charge(cfg: &Cfg, req: &Value, now: i64, soc_pct: f64) -> Option<Value> {
+    const DAY: i64 = 86_400;
+    let every = (full_charge_days(cfg)? * DAY as f64) as i64;
+    if num(cfg, "max_soc").ok()? < 100.0 {
+        return None;
+    }
+    let state = req.get("full_charge").filter(|v| v.is_object())?;
+    let time = |k: &str| state.get(k).and_then(Value::as_i64);
+    let last = match soc_pct >= vulpes_engine::history::FULL_SOC_PCT {
+        true => Some(now),
+        false => time("last_full"),
+    };
+    let due = last.map_or(now, |t| t + every);
+    let mut from = due - DAY;
+    if let Some(failed) = time("failed_at").filter(|_| last != Some(now)) {
+        from = from.max(failed + vulpes_engine::history::FULL_CHARGE_PAUSE_S);
+    }
+    Some(json!({"from": from, "due": due}))
 }
 
 /// The tariff the price sensor itself follows: `import = a · wholesale + b`,
@@ -1603,5 +1637,45 @@ mod tests {
     fn calibration_needs_planes() {
         let err = calibrate_ha(&json!({"cfg": {}, "lat": 52.0, "lon": 5.0})).unwrap_err();
         assert_eq!(err.to_string(), "no solar arrays configured");
+    }
+
+    #[test]
+    fn the_next_full_charge_follows_from_the_last() {
+        const DAY: i64 = 86_400;
+        let now = 1_794_139_200;
+        let cfg = json!({"full_charge_days": 7, "max_soc": 100});
+        let ask = |cfg: &Value, state: Value, soc: f64| {
+            full_charge(cfg.as_object().unwrap(), &json!({"full_charge": state}), now, soc)
+        };
+        let state = |last: Value, failed: Value| json!({"last_full": last, "failed_at": failed});
+        // Seven days after the last one; a day earlier counts too.
+        let last = now - 3 * DAY;
+        assert_eq!(
+            ask(&cfg, state(json!(last), Value::Null), 60.0),
+            Some(json!({"from": last + 6 * DAY, "due": last + 7 * DAY}))
+        );
+        // None on record: due now.
+        assert_eq!(
+            ask(&cfg, state(Value::Null, Value::Null), 99.0),
+            Some(json!({"from": now - DAY, "due": now}))
+        );
+        // Full right now, before it was recorded.
+        assert_eq!(
+            ask(&cfg, state(Value::Null, json!(now - 900)), 100.0),
+            Some(json!({"from": now + 6 * DAY, "due": now + 7 * DAY}))
+        );
+        // A failed attempt rests for a day; the due date stays, so it is not forgotten.
+        assert_eq!(
+            ask(&cfg, state(json!(now - 7 * DAY), json!(now - 900)), 99.0),
+            Some(json!({"from": now - 900 + DAY, "due": now}))
+        );
+        // Off, not possible, or the history not read yet.
+        let known = state(Value::Null, Value::Null);
+        assert_eq!(ask(&json!({"max_soc": 100}), known.clone(), 60.0), None);
+        assert_eq!(
+            ask(&json!({"full_charge_days": 7, "max_soc": 90}), known, 60.0),
+            None
+        );
+        assert_eq!(ask(&cfg, Value::Null, 60.0), None);
     }
 }

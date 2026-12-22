@@ -30,6 +30,13 @@ pub const MIN_DAYS: usize = 3;
 pub const GIVE_UP_S: i64 = 48 * HOUR;
 /// SOC tracking error above this (percentage points per hour) is degraded.
 pub const SOC_TRACKING_LIMIT_PCT: f64 = 5.0;
+/// A change of the SOC reading within a quarter hour this much larger than the battery can
+/// make is a correction by its BMS (percentage points).
+pub const SOC_JUMP_PCT: f64 = 10.0;
+/// Days the SOC jump check looks back.
+const SOC_JUMP_DAYS: i64 = 7;
+/// Days a full charge may be late before the check says so.
+const FULL_CHARGE_LATE_DAYS: f64 = 2.0;
 /// SOC tracking needs this many scored hours.
 pub const MIN_SOC_HOURS: usize = 12;
 
@@ -62,6 +69,9 @@ pub struct ReviewRequest {
     /// Solar planes are configured.
     #[serde(default)]
     pub has_pv: bool,
+    /// Days between the full charges the settings ask for; `None` for none.
+    #[serde(default)]
+    pub full_charge_days: Option<f64>,
 }
 
 /// MAE, RMSE and bias, in the unit of the series.
@@ -796,7 +806,11 @@ fn review_cached(store: &mut Store, req: &ReviewRequest) -> Result<(ReviewRespon
             "{unknown} slots had a mode that is no longer enabled; replayed as self-consume"
         ));
     }
-    let checks = checks(req, &windows);
+    let mut checks = checks(req, &windows);
+    checks.push(soc_jump_check(store, req, tz)?);
+    if let Some(days) = req.full_charge_days {
+        checks.push(full_charge_check(store, req, days)?);
+    }
     let resp = ReviewResponse {
         version: env!("CARGO_PKG_VERSION").into(),
         days: days.into_iter().map(|d| d.3).collect(),
@@ -874,6 +888,99 @@ fn checks(req: &ReviewRequest, w: &Windows) -> Vec<Check> {
     out
 }
 
+/// Whether the SOC reading jumped lately. A BMS that counts charge drifts, and corrects
+/// itself when the battery is really full or empty: the reading then changes by more than
+/// the battery can charge or discharge in that time.
+fn soc_jump_check(store: &Store, req: &ReviewRequest, tz: Tz) -> Result<Check> {
+    let from = req.now - SOC_JUMP_DAYS * 24 * HOUR;
+    let soc = store.samples(keys::SOC, SLOT_S, from, req.now + 1)?;
+    let slots: HashMap<i64, PlanSlotRecord> = store
+        .plan_slots(from, req.now + 1)?
+        .into_iter()
+        .map(|s| (s.ts, s))
+        .collect();
+    let b = &req.battery;
+    let pct = |w: f64| 100.0 * w * SLOT_S as f64 / HOUR as f64 / b.capacity_wh;
+    let up = pct(b.max_charge_w * b.charge_eff);
+    let down = pct(b.max_discharge_w / b.discharge_eff);
+    // A battery that was told to stay put cannot have discharged.
+    let held = |ts: i64| {
+        slots.get(&ts).is_some_and(|s| {
+            let mode = req.modes.iter().find(|m| Some(&m.name) == s.mode.as_ref());
+            s.active
+                && s.followed
+                && mode.is_some_and(|m| matches!(m.behaviour, Behaviour::NoDischarge | Behaviour::Idle))
+        })
+    };
+    let jump = soc.windows(2).rev().find(|w| {
+        let ((t, a), (u, z)) = (w[0], w[1]);
+        let possible = match z > a {
+            true => up,
+            false if held(t) => 0.0,
+            false => down,
+        };
+        u - t == SLOT_S && (z - a).abs() - possible >= SOC_JUMP_PCT
+    });
+    Ok(match jump {
+        None => check("soc_jump", "ok", ""),
+        Some(w) => {
+            let at = chrono::DateTime::from_timestamp(w[0].0, 0)
+                .map(|t| t.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_default();
+            check(
+                "soc_jump",
+                "degraded",
+                format!(
+                    "the battery's SOC reading went from {:.0} to {:.0} % within a quarter hour ({at}): it had \
+                     drifted, so the battery held {} than it showed",
+                    w[0].1,
+                    w[1].1,
+                    if w[1].1 > w[0].1 { "more" } else { "less" }
+                ),
+            )
+        }
+    })
+}
+
+/// Whether the full charges the settings ask for happen. Only while Vulpes is in control.
+fn full_charge_check(store: &Store, req: &ReviewRequest, days: f64) -> Result<Check> {
+    let day = 24 * HOUR;
+    let state = crate::history::full_charge_state(store, req.now)?;
+    let slots = store.plan_slots(req.now - day, req.now + 1)?;
+    if !slots.iter().any(|s| s.active) {
+        return Ok(check("full_charge", "ok", "not active"));
+    }
+    if state.failed_at.is_some() {
+        return Ok(check(
+            "full_charge",
+            "degraded",
+            format!(
+                "{} hours of charging a nearly full battery did not bring the SOC to 100 %; tried again a day \
+                 later",
+                crate::history::FULL_CHARGE_TRY_S / HOUR
+            ),
+        ));
+    }
+    // Without a full charge on record, count from the first reading.
+    let since = match state.last_full {
+        Some(t) => Some(t),
+        None => store
+            .samples(keys::SOC, SLOT_S, req.now - 60 * day, req.now + 1)?
+            .first()
+            .map(|s| s.0),
+    };
+    let ago = since.map_or(0.0, |t| (req.now - t) as f64 / day as f64);
+    Ok(if ago > days + FULL_CHARGE_LATE_DAYS {
+        check(
+            "full_charge",
+            "degraded",
+            format!("no full charge for {ago:.0} days; the settings ask for one every {days:.0}"),
+        )
+    } else {
+        check("full_charge", "ok", "")
+    })
+}
+
 /// JSON entry point: review the history file at `path`.
 pub fn review_json(path: &str, request: &str) -> Result<String> {
     let req: ReviewRequest = serde_json::from_str(request).map_err(|e| Error::Request(e.to_string()))?;
@@ -935,6 +1042,7 @@ mod tests {
             has_solar: false,
             has_battery: true,
             has_pv: false,
+            full_charge_days: None,
         }
     }
 
@@ -1273,7 +1381,7 @@ mod tests {
             }
         );
         let states: Vec<&str> = resp.checks.iter().map(|c| c.state.as_str()).collect();
-        assert_eq!(states, ["not_enough_data", "ok", "ok"]);
+        assert_eq!(states, ["not_enough_data", "ok", "ok", "ok"]);
         // PV planes without solar statistics: no costs, and the coverage check says why.
         let (d0, d1) = (midnight_of(2026, 11, 10), midnight_of(2026, 11, 11));
         write_day(&mut s, d0, d1, &|_| "self_consume", 0.0);
@@ -1588,5 +1696,93 @@ mod tests {
         }
         assert!(finite(&v));
         assert!(serde_json::from_str::<ReviewRequest>(r#"{"now": 1}"#).is_err());
+    }
+
+    /// Five quiet days in `plan_mode` at 50 %, then `last` as the final readings.
+    fn with_soc(plan_mode: &'static str, last: &[f64]) -> (Store, i64) {
+        let mut s = Store::open_in_memory().unwrap();
+        let d: Vec<i64> = (6..=11).map(|d| midnight_of(2026, 11, d)).collect();
+        for w in d.windows(2) {
+            write_day(&mut s, w[0], w[1], &|_| plan_mode, 50.0);
+        }
+        let rows: Vec<(i64, f64)> = last
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (d[5] - (last.len() - i) as i64 * SLOT_S, *v))
+            .collect();
+        s.put_samples(keys::SOC, SLOT_S, &rows).unwrap();
+        s.put_samples(keys::SOC, SLOT_S, &[(d[5], *last.last().unwrap_or(&50.0))])
+            .unwrap();
+        (s, d[5] + HOUR)
+    }
+
+    fn check_of(s: &mut Store, req: &ReviewRequest, name: &str) -> Option<Check> {
+        let resp = review(s, req).unwrap();
+        resp.checks.into_iter().find(|c| c.check == name)
+    }
+
+    #[test]
+    fn a_jump_of_the_soc_reading_is_reported() {
+        let hold = |now| {
+            let mut r = request(now);
+            r.modes.push(mode("hold", Behaviour::NoDischarge));
+            r
+        };
+        // 3 kW moves this 10 kWh battery 7.5 points per quarter hour.
+        for (plan_mode, last, state) in [
+            ("hold", vec![], "ok"),
+            ("hold", vec![49.0, 48.0], "ok"),
+            ("hold", vec![50.0, 39.0], "degraded"),
+            ("self_consume", vec![50.0, 39.0], "ok"),
+            ("self_consume", vec![50.0, 32.0], "degraded"),
+            ("charge", vec![50.0, 57.0], "ok"),
+            ("charge", vec![61.0, 100.0], "degraded"),
+        ] {
+            let (mut s, now) = with_soc(plan_mode, &last);
+            let c = check_of(&mut s, &hold(now), "soc_jump").unwrap();
+            assert_eq!(c.state, state, "{plan_mode} {last:?}: {}", c.detail);
+        }
+        let (mut s, now) = with_soc("hold", &[20.0, 3.0]);
+        let detail = check_of(&mut s, &hold(now), "soc_jump").unwrap().detail;
+        assert!(
+            detail.contains("from 20 to 3 %") && detail.contains("less"),
+            "{detail}"
+        );
+        assert!(detail.contains("2026-11-10 23:30"), "{detail}");
+        // A week later it is history.
+        let c = check_of(&mut s, &hold(now + 8 * 24 * HOUR), "soc_jump").unwrap();
+        assert_eq!(c.state, "ok");
+    }
+
+    #[test]
+    fn missing_full_charges_are_reported() {
+        let with = |now, days| ReviewRequest {
+            full_charge_days: days,
+            ..request(now)
+        };
+        let (mut s, now) = with_soc("self_consume", &[]);
+        assert_eq!(check_of(&mut s, &with(now, None), "full_charge"), None);
+        // Five days of history without one.
+        let state = |s: &mut Store, days| check_of(s, &with(now, Some(days)), "full_charge").unwrap();
+        assert_eq!(state(&mut s, 7.0).state, "ok");
+        let late = state(&mut s, 2.0);
+        assert_eq!(late.state, "degraded");
+        assert!(
+            late.detail.contains("no full charge for 5 days"),
+            "{}",
+            late.detail
+        );
+        // Three hours of charging at 99 %.
+        let (mut s, now) = with_soc("charge", &[99.0; 12]);
+        let failed = check_of(&mut s, &with(now, Some(7.0)), "full_charge").unwrap();
+        assert_eq!(failed.state, "degraded");
+        assert!(failed.detail.contains("3 hours"), "{}", failed.detail);
+        // Without anything on record there is nothing to say.
+        let empty = check_of(
+            &mut Store::open_in_memory().unwrap(),
+            &with(now, Some(7.0)),
+            "full_charge",
+        );
+        assert_eq!(empty.unwrap().state, "ok");
     }
 }

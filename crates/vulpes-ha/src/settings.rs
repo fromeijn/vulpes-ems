@@ -24,6 +24,9 @@ pub const CONF_TARIFF_A: &str = "tariff_a";
 pub const CONF_TARIFF_B: &str = "tariff_b";
 pub const CONF_EXPORT_A: &str = "export_a";
 pub const CONF_EXPORT_B: &str = "export_b";
+/// A full charge at least every so many days, so the BMS can correct its state of
+/// charge; 0 (the default, also for settings from before it existed) for never.
+pub const CONF_FULL_CHARGE_DAYS: &str = "full_charge_days";
 /// How the contract bills: `quarter` (default, also for settings from before
 /// it existed) or `hour`.
 pub const CONF_BILLING_INTERVAL: &str = "billing_interval";
@@ -44,7 +47,7 @@ pub const ENERGY_KEYS: [&str; 5] = [
 
 /// Every error key the checks here can return; each needs a string in
 /// `strings.json` (checked by `tests/test_strings.py`).
-pub const ERROR_KEYS: [&str; 12] = [
+pub const ERROR_KEYS: [&str; 13] = [
     "soc_unavailable",
     "no_prices",
     "grid_import_required",
@@ -52,6 +55,7 @@ pub const ERROR_KEYS: [&str; 12] = [
     "no_statistics",
     "no_complete_hours",
     "soc_range",
+    "full_charge_max_soc",
     "export_needs_import_a",
     "charge_w_too_high",
     "discharge_w_too_high",
@@ -176,10 +180,18 @@ fn error(field: &str, key: &str) -> Errors {
     e
 }
 
-/// Errors for the battery step.
+/// Days between full charges; `None` when they are off.
+pub fn full_charge_days(cfg: &Cfg) -> Option<f64> {
+    Some(num_or(cfg, CONF_FULL_CHARGE_DAYS, 0.0)).filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// Errors for the battery step. A full charge needs a maximum SOC of 100 %.
 pub fn check_battery(cfg: &Cfg) -> Result<Errors> {
-    Ok(if num(cfg, CONF_MIN_SOC)? >= num(cfg, CONF_MAX_SOC)? {
+    let max_soc = num(cfg, CONF_MAX_SOC)?;
+    Ok(if num(cfg, CONF_MIN_SOC)? >= max_soc {
         error("base", "soc_range")
+    } else if full_charge_days(cfg).is_some() && max_soc < 100.0 {
+        error(CONF_FULL_CHARGE_DAYS, "full_charge_max_soc")
     } else {
         Errors::new()
     })
@@ -577,6 +589,24 @@ mod tests {
             json!({"base": "soc_range"})
         );
         assert!(check_battery(&Cfg::new()).is_err());
+    }
+
+    #[test]
+    fn full_charges_need_the_whole_battery() {
+        let check = |max: i64, days: Value| {
+            let c = cfg(json!({"min_soc": 10, "max_soc": max, "full_charge_days": days}));
+            Value::Object(check_battery(&c).unwrap())
+        };
+        assert_eq!(check(100, json!(7)), json!({}));
+        assert_eq!(check(90, json!(0)), json!({}));
+        assert_eq!(
+            check(90, json!(7)),
+            json!({"full_charge_days": "full_charge_max_soc"})
+        );
+        // Off by default and for values that make no sense.
+        assert_eq!(full_charge_days(&Cfg::new()), None);
+        assert_eq!(full_charge_days(&cfg(json!({"full_charge_days": -1}))), None);
+        assert_eq!(full_charge_days(&cfg(json!({"full_charge_days": 7}))), Some(7.0));
     }
 
     #[test]
